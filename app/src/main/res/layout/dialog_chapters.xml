@@ -1,0 +1,65 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="16dp">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="One entry per line: timestamp|title\nExamples: 00:00|Intro  or  01:12:30.500|Climax"
+            android:textAppearance="?attr/textAppearanceBodySmall" />
+
+        <EditText
+            android:id="@+id/editChaptersInput"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:fontFamily="monospace"
+            android:gravity="top|start"
+            android:hint="00:00|Intro\n05:30|Scene 1"
+            android:inputType="textMultiLine"
+            android:minLines="5"
+            android:textSize="12sp" />
+
+        <EditText
+            android:id="@+id/editChapterImportPath"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:hint="Import .txt/.xml path (optional)"
+            android:inputType="textUri"
+            android:textSize="12sp" />
+
+        <com.google.android.material.button.MaterialButton
+            android:id="@+id/btnLoadChapterFile"
+            style="@style/Widget.Material3.Button.TonalButton"
+            android:layout_width="wrap_content"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="4dp"
+            android:text="Load File"
+            android:textAllCaps="false" />
+
+        <TextView
+            android:id="@+id/txtChapterValidation"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:textColor="@color/status_error"
+            android:textSize="12sp" />
+
+        <CheckBox
+            android:id="@+id/checkInPlaceChapters"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:checked="true"
+            android:text="Fast &lt;1s in-place edit (mkvpropedit, MKV only)" />
+
+    </LinearLayout>
+</ScrollView>
