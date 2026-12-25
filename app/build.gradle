@@ -10,8 +10,8 @@ android {
         applicationId "com.lijesh.mkvremux"
         minSdk 26
         targetSdk 35
-        versionCode 1
-        versionName "0.1.0-smoke"
+        versionCode 2
+        versionName "0.2.0-mvp"
         ndk {
             abiFilters "arm64-v8a"
         }
@@ -46,4 +46,5 @@ dependencies {
     implementation "androidx.appcompat:appcompat:1.7.0"
     implementation "com.google.android.material:material:1.12.0"
     implementation "androidx.core:core:1.13.1"
+    implementation "androidx.recyclerview:recyclerview:1.4.0"
 }
