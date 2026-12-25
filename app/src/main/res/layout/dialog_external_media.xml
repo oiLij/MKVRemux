@@ -1,0 +1,82 @@
+<?xml version="1.0" encoding="utf-8"?>
+<ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:padding="16dp">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="@string/audio_hidden_tip"
+            android:textAppearance="?attr/textAppearanceBodySmall" />
+
+        <Spinner
+            android:id="@+id/spinnerExternalFile"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="10dp" />
+
+        <EditText
+            android:id="@+id/editExternalPath"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:hint="Or paste full file path (/storage/emulated/0/…)"
+            android:inputType="textUri"
+            android:textSize="13sp" />
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:text="Language"
+            android:textAppearance="?attr/textAppearanceLabelMedium" />
+
+        <Spinner
+            android:id="@+id/spinnerExternalLang"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content" />
+
+        <EditText
+            android:id="@+id/editCustomLang"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="Custom ISO 639-2 code (optional, e.g. fra)"
+            android:inputType="text"
+            android:textSize="13sp" />
+
+        <EditText
+            android:id="@+id/editExternalDelay"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:hint="Sync delay in ms (e.g. 0, -250, 500)"
+            android:inputType="numberSigned"
+            android:text="0"
+            android:textSize="13sp" />
+
+        <EditText
+            android:id="@+id/editExternalTrackId"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:hint="Track ID (default 0; probed for multi-track .mka)"
+            android:inputType="number"
+            android:text="0"
+            android:textSize="13sp" />
+
+        <CheckBox
+            android:id="@+id/checkExternalDefault"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:checked="true"
+            android:text="Set as default track" />
+
+    </LinearLayout>
+</ScrollView>
