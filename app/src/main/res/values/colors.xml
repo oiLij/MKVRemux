@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="status_idle">#607D8B</color>
+    <color name="status_running">#1976D2</color>
+    <color name="status_success">#2E7D32</color>
+    <color name="status_warning">#EF6C00</color>
+    <color name="status_error">#C62828</color>
+    <color name="badge_mkv">#1565C0</color>
+    <color name="badge_mp4">#6A1B9A</color>
+    <color name="badge_webm">#00695C</color>
+</resources>
