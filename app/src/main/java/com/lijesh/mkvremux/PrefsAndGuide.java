@@ -14,6 +14,8 @@ public final class PrefsAndGuide {
     private static final String PREFS_NAME = "mkvremux_prefs";
     private static final String KEY_ONBOARDING_DONE = "onboarding_done";
     private static final String KEY_HISTORY = "history_json";
+    public static final String KEY_FLUSH_ON_CLOSE = "flush_on_close";
+    public static final String LABEL_FLUSH_ON_CLOSE = "Extra-safe disk flush (slower on large files)";
     private static final int MAX_HISTORY = 30;
 
     private PrefsAndGuide() {}
@@ -28,6 +30,14 @@ public final class PrefsAndGuide {
 
     public static void setOnboardingDone(Context context, boolean done) {
         prefs(context).edit().putBoolean(KEY_ONBOARDING_DONE, done).apply();
+    }
+
+    public static boolean isFlushOnClose(Context context) {
+        return prefs(context).getBoolean(KEY_FLUSH_ON_CLOSE, false);
+    }
+
+    public static void setFlushOnClose(Context context, boolean enabled) {
+        prefs(context).edit().putBoolean(KEY_FLUSH_ON_CLOSE, enabled).apply();
     }
 
     public static void addHistory(Context context, ToolModels.HistoryEntry entry) {
@@ -84,13 +94,18 @@ public final class PrefsAndGuide {
                 + "• Extract supports MKV sources only in this edition (MP4/WebM extract requires FFmpeg).\n\n"
                 + "Why .mp3 and .flac are hidden:\n"
                 + "• Movie audio tracks normally use EAC3/AC3/AAC/DTS/TrueHD/Opus. .mp3/.flac are hidden from the picker to avoid accidental mismatches (paste a full path if ever needed).\n\n"
+                + "Speed tip — Extra-safe disk flush:\n"
+                + "• " + LABEL_FLUSH_ON_CLOSE + " is OFF by default so large remuxes finish faster on Android storage.\n"
+                + "• Enable it in settings only if you want forced disk flushing when closing the output file.\n\n"
+                + "Multi-track extract:\n"
+                + "• Selecting multiple tracks extracts them in a single mkvextract pass so large MKV files are read only once.\n\n"
                 + "Audio/Subtitle sync (+/- ms):\n"
                 + "• Positive (+500 ms) delays the track (plays later).\n"
                 + "• Negative (-500 ms) advances the track (plays earlier).\n\n"
-                + "Background reliability tips (Vivo Y100 5G / Funtouch OS 15):\n"
+                + "Background reliability tips:\n"
                 + "• App Info → Battery → Unrestricted.\n"
                 + "• Background power consumption management → Allow.\n"
-                + "• Autostart → On.\n"
-                + "• Lock MKVRemux card in Recent Apps during long remuxes.";
+                + "• Autostart → On (if supported by your device).\n"
+                + "• Lock MKVRemux in Recent Apps during long remuxes.";
     }
 }
