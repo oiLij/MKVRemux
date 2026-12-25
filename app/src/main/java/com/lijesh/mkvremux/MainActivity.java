@@ -8,22 +8,32 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
 import android.content.pm.PackageManager;
+import android.graphics.Color;
+import android.graphics.drawable.GradientDrawable;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
-import android.os.Environment;
 import android.provider.Settings;
 import android.text.Editable;
+import android.text.TextUtils;
 import android.text.TextWatcher;
+import android.util.TypedValue;
+import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
+import android.view.inputmethod.InputMethodManager;
 import android.widget.ArrayAdapter;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.ImageView;
+import android.widget.LinearLayout;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
@@ -35,7 +45,9 @@ import androidx.recyclerview.widget.RecyclerView;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.card.MaterialCardView;
 import com.google.android.material.chip.Chip;
+import com.google.android.material.chip.ChipGroup;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
+import com.google.android.material.materialswitch.MaterialSwitch;
 import com.google.android.material.progressindicator.LinearProgressIndicator;
 import com.google.android.material.textfield.TextInputEditText;
 
@@ -45,14 +57,17 @@ import java.util.ArrayList;
 import java.util.Collections;
 import java.util.Comparator;
 import java.util.Date;
+import java.util.HashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
 public class MainActivity extends AppCompatActivity {
 
     private static final int REQ_POST_NOTIF = 101;
+    private static final String FILTER_ALL = "__ALL__";
 
     private MaterialCardView cardJobStatus;
     private TextView txtJobTitle;
@@ -61,10 +76,13 @@ public class MainActivity extends AppCompatActivity {
     private MaterialButton btnJobLog;
     private MaterialButton btnJobCancel;
     private MaterialButton btnJobDismiss;
-    private TextView txtEmptyState;
-    private RecyclerView recyclerFiles;
+    private LinearLayout searchContainer;
     private TextInputEditText editSearch;
     private MaterialButton btnSort;
+    private ChipGroup chipGroupFolders;
+    private TextView txtActiveFolder;
+    private TextView txtEmptyState;
+    private RecyclerView recyclerFiles;
 
     private FileAdapter adapter;
     private ExecutorService executor;
@@ -72,9 +90,34 @@ public class MainActivity extends AppCompatActivity {
     private final List<ToolModels.FileItem> shownFiles = new ArrayList<>();
     private final List<String> customDirs = new ArrayList<>();
 
-    private String activeFilter = "All";
+    private String activeFolderPath = null; // null = All Videos
     private int sortMode = 0; // 0=Newest, 1=Name, 2=Size
     private boolean receiverRegistered = false;
+    private AlertDialog activeFolderDialog = null;
+
+    private final ActivityResultLauncher<Uri> openDocumentTreeLauncher =
+            registerForActivityResult(new ActivityResultContracts.OpenDocumentTree(), uri -> {
+                if (uri == null || isFinishing() || isDestroyed()) return;
+                String resolved = StorageHelper.resolveSafUriToPath(this, uri);
+                if (resolved == null || resolved.trim().isEmpty()) {
+                    Toast.makeText(this,
+                            "Could not resolve that folder path. Try the in-app folder browser.",
+                            Toast.LENGTH_LONG).show();
+                    return;
+                }
+                File target = new File(resolved);
+                if (target.isFile()) {
+                    dismissActiveFolderDialog();
+                    openRemuxActivity(target.getAbsolutePath());
+                } else if (target.isDirectory()) {
+                    dismissActiveFolderDialog();
+                    applySelectedFolder(target.getAbsolutePath());
+                } else {
+                    Toast.makeText(this,
+                            "Selected path is unavailable. Try the in-app folder browser.",
+                            Toast.LENGTH_LONG).show();
+                }
+            });
 
     private final BroadcastReceiver jobReceiver = new BroadcastReceiver() {
         @Override
@@ -99,23 +142,26 @@ public class MainActivity extends AppCompatActivity {
         btnJobLog = findViewById(R.id.btnJobLog);
         btnJobCancel = findViewById(R.id.btnJobCancel);
         btnJobDismiss = findViewById(R.id.btnJobDismiss);
-        txtEmptyState = findViewById(R.id.txtEmptyState);
-        recyclerFiles = findViewById(R.id.recyclerFiles);
+        searchContainer = findViewById(R.id.searchContainer);
         editSearch = findViewById(R.id.editSearch);
         btnSort = findViewById(R.id.btnSort);
+        chipGroupFolders = findViewById(R.id.chipGroupFolders);
+        txtActiveFolder = findViewById(R.id.txtActiveFolder);
+        txtEmptyState = findViewById(R.id.txtEmptyState);
+        recyclerFiles = findViewById(R.id.recyclerFiles);
 
         recyclerFiles.setLayoutManager(new LinearLayoutManager(this));
-        adapter = new FileAdapter(shownFiles, item -> {
-            Intent i = new Intent(MainActivity.this, RemuxActivity.class);
-            i.putExtra(RemuxActivity.EXTRA_VIDEO_PATH, item.path);
-            startActivity(i);
-        });
+        adapter = new FileAdapter(shownFiles, item -> openRemuxActivity(item.path));
         recyclerFiles.setAdapter(adapter);
 
+        findViewById(R.id.btnSearchToggle).setOnClickListener(v -> toggleSearchBar());
         findViewById(R.id.btnGuide).setOnClickListener(v -> showGuideDialog());
         findViewById(R.id.btnHistory).setOnClickListener(v -> showHistoryDialog());
         findViewById(R.id.btnMergeQueue).setOnClickListener(v -> showMergeDialog());
-        findViewById(R.id.btnRefresh).setOnClickListener(v -> refreshFiles());
+        findViewById(R.id.btnRefresh).setOnClickListener(v -> {
+            loadFolderChips();
+            refreshFiles();
+        });
 
         btnJobCancel.setOnClickListener(v -> RemuxService.cancelActive(this));
         btnJobDismiss.setOnClickListener(v -> RemuxService.clearLastState(this));
@@ -126,8 +172,6 @@ public class MainActivity extends AppCompatActivity {
             btnSort.setText(sortMode == 0 ? "Newest" : (sortMode == 1 ? "Name" : "Size"));
             applyFilters();
         });
-
-        setupFolderChips();
 
         if (editSearch != null) {
             editSearch.addTextChangedListener(new TextWatcher() {
@@ -145,6 +189,7 @@ public class MainActivity extends AppCompatActivity {
             showWelcomeDialog();
         }
         renderJobState(RemuxService.getLastState());
+        loadFolderChips();
         refreshFiles();
     }
 
@@ -154,78 +199,268 @@ public class MainActivity extends AppCompatActivity {
         renderJobState(RemuxService.getLastState());
     }
 
-    private void setupFolderChips() {
-        Chip chipAll = findViewById(R.id.chipAll);
-        Chip chipKetch = findViewById(R.id.chipKetch);
-        Chip chipAdm = findViewById(R.id.chipAdm);
-        Chip chip1dm = findViewById(R.id.chip1dm);
-        Chip chipBrowse = findViewById(R.id.chipBrowse);
-        Chip chipPath = findViewById(R.id.chipPath);
-
-        chipAll.setOnClickListener(v -> { activeFilter = "All"; applyFilters(); });
-        chipKetch.setOnClickListener(v -> { activeFilter = "Ketch"; applyFilters(); });
-        chipAdm.setOnClickListener(v -> { activeFilter = "ADM"; applyFilters(); });
-        chip1dm.setOnClickListener(v -> { activeFilter = "1DM"; applyFilters(); });
-
-        chipBrowse.setOnClickListener(v -> showBrowseSubdirDialog());
-        chipPath.setOnClickListener(v -> showCustomPathDialog());
+    private void openRemuxActivity(String videoPath) {
+        if (videoPath == null || videoPath.trim().isEmpty()) return;
+        Intent i = new Intent(MainActivity.this, RemuxActivity.class);
+        i.putExtra(RemuxActivity.EXTRA_VIDEO_PATH, videoPath);
+        startActivity(i);
     }
 
-    private void showBrowseSubdirDialog() {
-        List<String> dirs = StorageHelper.listDownloadSubdirs();
-        if (dirs.isEmpty()) {
-            Toast.makeText(this, "No Download folders accessible yet", Toast.LENGTH_SHORT).show();
-            return;
+    private void toggleSearchBar() {
+        if (searchContainer == null) return;
+        boolean showing = searchContainer.getVisibility() == View.VISIBLE;
+        if (showing) {
+            searchContainer.setVisibility(View.GONE);
+            if (editSearch != null) {
+                editSearch.setText("");
+                InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                if (imm != null) {
+                    imm.hideSoftInputFromWindow(editSearch.getWindowToken(), 0);
+                }
+            }
+        } else {
+            searchContainer.setVisibility(View.VISIBLE);
+            if (editSearch != null) {
+                editSearch.requestFocus();
+                InputMethodManager imm = (InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                if (imm != null) {
+                    imm.showSoftInput(editSearch, InputMethodManager.SHOW_IMPLICIT);
+                }
+            }
         }
-        String[] items = dirs.toArray(new String[0]);
-        new MaterialAlertDialogBuilder(this)
-                .setTitle("Browse Download Subfolder")
-                .setItems(items, (d, which) -> {
-                    customDirs.clear();
-                    customDirs.add(items[which]);
-                    activeFilter = "All";
-                    refreshFiles();
-                })
-                .setNeutralButton("Reset All", (d, w) -> {
-                    customDirs.clear();
-                    refreshFiles();
-                })
-                .setNegativeButton(R.string.action_close, null)
-                .show();
     }
 
-    private void showCustomPathDialog() {
-        EditText input = new EditText(this);
-        input.setHint("/storage/emulated/0/Movies/...");
-        new MaterialAlertDialogBuilder(this)
-                .setTitle("Add Folder Path")
-                .setView(input)
-                .setPositiveButton("Scan", (d, w) -> {
-                    String p = StorageHelper.normalizePath(input.getText().toString());
-                    if (!p.isEmpty()) {
-                        File f = new File(p);
-                        if (f.isFile()) {
-                            Intent i = new Intent(MainActivity.this, RemuxActivity.class);
-                            i.putExtra(RemuxActivity.EXTRA_VIDEO_PATH, f.getAbsolutePath());
-                            startActivity(i);
-                        } else {
-                            customDirs.clear();
-                            customDirs.add(p);
-                            refreshFiles();
-                        }
-                    }
-                })
-                .setNegativeButton(R.string.action_cancel, null)
-                .show();
+    private void loadFolderChips() {
+        if (executor == null || executor.isShutdown()) return;
+        executor.execute(() -> {
+            List<StorageHelper.FolderInfo> discovered = StorageHelper.discoverVideoFolders();
+            if (discovered == null) discovered = Collections.emptyList();
+            final List<StorageHelper.FolderInfo> finalDiscovered = discovered;
+            runOnUiThread(() -> {
+                if (isFinishing() || isDestroyed() || chipGroupFolders == null) return;
+                renderFolderChips(finalDiscovered);
+            });
+        });
+    }
+
+    private void renderFolderChips(List<StorageHelper.FolderInfo> discovered) {
+        chipGroupFolders.removeAllViews();
+
+        Set<String> addedPaths = new HashSet<>();
+        addFilterChip("All Videos", FILTER_ALL, activeFolderPath == null);
+
+        String dlRoot = StorageHelper.DOWNLOAD_ROOT;
+        addFilterChip("Downloads", dlRoot, dlRoot.equals(activeFolderPath));
+        addedPaths.add(dlRoot);
+
+        String mvRoot = StorageHelper.MOVIES_ROOT;
+        addFilterChip("Movies", mvRoot, mvRoot.equals(activeFolderPath));
+        addedPaths.add(mvRoot);
+        addedPaths.add(StorageHelper.STORAGE_ROOT);
+
+        for (StorageHelper.FolderInfo info : discovered) {
+            if (info == null || info.path == null || info.path.isEmpty()) continue;
+            if (addedPaths.contains(info.path)) continue;
+            addedPaths.add(info.path);
+            String label = (info.name != null && !info.name.isEmpty())
+                    ? info.name
+                    : StorageHelper.shortDisplayName(info.path);
+            if (info.videoCount > 0) {
+                label = label + " (" + info.videoCount + ")";
+            }
+            addFilterChip(label, info.path, info.path.equals(activeFolderPath));
+        }
+
+        Chip browseChip = new Chip(this);
+        browseChip.setId(View.generateViewId());
+        browseChip.setText("Browse");
+        browseChip.setCheckable(false);
+        browseChip.setClickable(true);
+        browseChip.setOnClickListener(v -> showFolderBrowserDialog(
+                activeFolderPath != null ? activeFolderPath : StorageHelper.DOWNLOAD_ROOT));
+        chipGroupFolders.addView(browseChip);
+
+        updateActiveFolderBanner();
+    }
+
+    private void addFilterChip(String label, String folderPath, boolean checked) {
+        Chip chip = new Chip(this);
+        chip.setId(View.generateViewId());
+        chip.setText(label);
+        chip.setCheckable(true);
+        chip.setChecked(checked);
+        chip.setOnClickListener(v -> {
+            if (FILTER_ALL.equals(folderPath)) {
+                activeFolderPath = null;
+                customDirs.clear();
+            } else {
+                activeFolderPath = folderPath;
+                customDirs.clear();
+                customDirs.add(folderPath);
+            }
+            updateActiveFolderBanner();
+            refreshFiles();
+        });
+        chipGroupFolders.addView(chip);
+    }
+
+    private void updateActiveFolderBanner() {
+        if (txtActiveFolder == null) return;
+        if (activeFolderPath == null) {
+            txtActiveFolder.setVisibility(View.GONE);
+        } else {
+            txtActiveFolder.setVisibility(View.VISIBLE);
+            txtActiveFolder.setText("Showing: " + formatShortBreadcrumb(activeFolderPath));
+        }
+    }
+
+    private void applySelectedFolder(String folderPath) {
+        if (folderPath == null || folderPath.trim().isEmpty()) return;
+        activeFolderPath = folderPath;
+        customDirs.clear();
+        customDirs.add(folderPath);
+        updateActiveFolderBanner();
+        loadFolderChips();
+        refreshFiles();
+        Toast.makeText(this, "Folder: " + StorageHelper.shortDisplayName(folderPath), Toast.LENGTH_SHORT).show();
+    }
+
+    private void dismissActiveFolderDialog() {
+        if (activeFolderDialog != null && activeFolderDialog.isShowing()) {
+            try {
+                activeFolderDialog.dismiss();
+            } catch (Exception ignored) {
+            }
+        }
+        activeFolderDialog = null;
+    }
+
+    public void showFolderBrowserDialog(String startDir) {
+        View view = LayoutInflater.from(this).inflate(R.layout.dialog_folder_browser, null);
+        MaterialButton btnUp = view.findViewById(R.id.btnFolderUp);
+        TextView txtBreadcrumb = view.findViewById(R.id.txtFolderBreadcrumb);
+        RecyclerView recyclerFolders = view.findViewById(R.id.recyclerFolders);
+        TextView txtFolderEmpty = view.findViewById(R.id.txtFolderEmpty);
+        MaterialButton btnSystemPicker = view.findViewById(R.id.btnSystemPicker);
+        MaterialButton btnUseThisFolder = view.findViewById(R.id.btnUseThisFolder);
+
+        String initial = (startDir != null && !startDir.trim().isEmpty())
+                ? startDir : StorageHelper.DOWNLOAD_ROOT;
+        File initFile = new File(initial);
+        if (!initFile.exists() || !initFile.isDirectory()) {
+            initial = StorageHelper.STORAGE_ROOT;
+        }
+        final String[] currentDir = new String[]{initial};
+        final List<StorageHelper.FolderInfo> folderItems = new ArrayList<>();
+
+        recyclerFolders.setLayoutManager(new LinearLayoutManager(this));
+        FolderBrowserAdapter[] adapterHolder = new FolderBrowserAdapter[1];
+
+        Runnable[] loadDirHolder = new Runnable[1];
+        loadDirHolder[0] = () -> {
+            final String targetDir = currentDir[0];
+            txtBreadcrumb.setText(formatShortBreadcrumb(targetDir));
+            String parent = StorageHelper.getParentFolder(targetDir);
+            boolean canGoUp = parent != null
+                    && !parent.equals(targetDir)
+                    && !StorageHelper.STORAGE_ROOT.equals(targetDir);
+            btnUp.setEnabled(canGoUp);
+
+            if (executor == null || executor.isShutdown()) return;
+            executor.execute(() -> {
+                List<StorageHelper.FolderInfo> children = StorageHelper.listChildDirsWithCounts(targetDir);
+                if (children == null) children = Collections.emptyList();
+                final List<StorageHelper.FolderInfo> finalChildren = children;
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    folderItems.clear();
+                    folderItems.addAll(finalChildren);
+                    if (adapterHolder[0] != null) adapterHolder[0].notifyDataSetChanged();
+                    txtFolderEmpty.setVisibility(folderItems.isEmpty() ? View.VISIBLE : View.GONE);
+                    recyclerFolders.setVisibility(folderItems.isEmpty() ? View.GONE : View.VISIBLE);
+                });
+            });
+        };
+
+        adapterHolder[0] = new FolderBrowserAdapter(folderItems, folder -> {
+            if (folder != null && folder.path != null && !folder.path.isEmpty()) {
+                currentDir[0] = folder.path;
+                loadDirHolder[0].run();
+            }
+        });
+        recyclerFolders.setAdapter(adapterHolder[0]);
+
+        btnUp.setOnClickListener(v -> {
+            String parent = StorageHelper.getParentFolder(currentDir[0]);
+            if (parent != null && !parent.equals(currentDir[0])) {
+                currentDir[0] = parent;
+                loadDirHolder[0].run();
+            }
+        });
+
+        btnSystemPicker.setOnClickListener(v -> {
+            try {
+                openDocumentTreeLauncher.launch(null);
+            } catch (Exception e) {
+                Toast.makeText(this,
+                        "System picker unavailable. Use the in-app folder browser.",
+                        Toast.LENGTH_SHORT).show();
+            }
+        });
+
+        AlertDialog dialog = new MaterialAlertDialogBuilder(this)
+                .setTitle("Browse Folders")
+                .setView(view)
+                .setNegativeButton(R.string.action_close, null)
+                .create();
+
+        btnUseThisFolder.setOnClickListener(v -> {
+            applySelectedFolder(currentDir[0]);
+            dialog.dismiss();
+        });
+
+        dialog.setOnDismissListener(d -> {
+            if (activeFolderDialog == dialog) activeFolderDialog = null;
+        });
+
+        activeFolderDialog = dialog;
+        loadDirHolder[0].run();
+        dialog.show();
+    }
+
+    public static String formatShortBreadcrumb(String dirPath) {
+        if (dirPath == null || dirPath.trim().isEmpty()) return "Storage";
+        String normalized = dirPath.endsWith("/") && dirPath.length() > 1
+                ? dirPath.substring(0, dirPath.length() - 1)
+                : dirPath;
+        if (StorageHelper.STORAGE_ROOT.equals(normalized)) {
+            return "Storage";
+        }
+        if (normalized.startsWith(StorageHelper.STORAGE_ROOT + "/")) {
+            String rel = normalized.substring(StorageHelper.STORAGE_ROOT.length() + 1);
+            String[] parts = rel.split("/");
+            StringBuilder sb = new StringBuilder("Storage");
+            for (String part : parts) {
+                if (part != null && !part.isEmpty()) {
+                    sb.append(" › ").append(part);
+                }
+            }
+            return sb.toString();
+        }
+        return StorageHelper.shortDisplayName(normalized);
     }
 
     private void refreshFiles() {
+        if (executor == null || executor.isShutdown()) return;
+        final List<String> dirsSnapshot = new ArrayList<>(customDirs);
         executor.execute(() -> {
-            List<ToolModels.FileItem> scanned = StorageHelper.listFiles(StorageHelper.VIDEO_EXTS, customDirs);
+            List<ToolModels.FileItem> scanned = StorageHelper.listFiles(StorageHelper.VIDEO_EXTS, dirsSnapshot);
+            if (scanned == null) scanned = Collections.emptyList();
+            final List<ToolModels.FileItem> finalScanned = scanned;
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 allFiles.clear();
-                allFiles.addAll(scanned);
+                allFiles.addAll(finalScanned);
                 applyFilters();
             });
         });
@@ -237,12 +472,7 @@ public class MainActivity extends AppCompatActivity {
                 : "";
         shownFiles.clear();
         for (ToolModels.FileItem item : allFiles) {
-            if (!"All".equals(activeFilter)) {
-                String p = item.path.toLowerCase(Locale.US);
-                if (!p.contains("/" + activeFilter.toLowerCase(Locale.US))) {
-                    continue;
-                }
-            }
+            if (item == null || item.name == null) continue;
             if (!query.isEmpty() && !item.name.toLowerCase(Locale.US).contains(query)) {
                 continue;
             }
@@ -283,12 +513,13 @@ public class MainActivity extends AppCompatActivity {
             btnJobDismiss.setVisibility(View.VISIBLE);
             String msg = state.errorMsg != null && !state.errorMsg.isEmpty()
                     ? state.errorMsg
-                    : (state.outputPath != null ? state.outputPath : "");
+                    : (state.outputPath != null ? StorageHelper.shortDisplayName(state.outputPath) : "");
             txtJobMessage.setText(msg);
         }
     }
 
     private void showLogDialog(ToolModels.JobState state) {
+        if (state == null) return;
         String text = (state.logTail != null && !state.logTail.isEmpty())
                 ? state.logTail
                 : (state.errorMsg != null ? state.errorMsg : "No log output captured.");
@@ -341,6 +572,7 @@ public class MainActivity extends AppCompatActivity {
                 .setCancelable(true)
                 .setPositiveButton("Continue", (d, w) -> {
                     PrefsAndGuide.setOnboardingDone(this, true);
+                    loadFolderChips();
                     refreshFiles();
                 })
                 .setNegativeButton(R.string.action_skip, (d, w) -> PrefsAndGuide.setOnboardingDone(this, true))
@@ -349,13 +581,23 @@ public class MainActivity extends AppCompatActivity {
 
     private void showGuideDialog() {
         View view = LayoutInflater.from(this).inflate(R.layout.dialog_guide, null);
+        MaterialSwitch switchFlush = view.findViewById(R.id.switchFlushOnClose);
         TextView txtGuide = view.findViewById(R.id.txtGuideContent);
         MaterialButton btnTest = view.findViewById(R.id.btnTestBinaries);
         TextView txtOut = view.findViewById(R.id.txtBinaryTestOutput);
+
+        if (switchFlush != null) {
+            switchFlush.setText(PrefsAndGuide.LABEL_FLUSH_ON_CLOSE);
+            switchFlush.setChecked(PrefsAndGuide.isFlushOnClose(this));
+            switchFlush.setOnCheckedChangeListener((buttonView, isChecked) ->
+                    PrefsAndGuide.setFlushOnClose(this, isChecked));
+        }
+
         txtGuide.setText(PrefsAndGuide.buildGuideText());
 
         btnTest.setOnClickListener(v -> {
             txtOut.setText("Running --version checks…");
+            if (executor == null || executor.isShutdown()) return;
             executor.execute(() -> {
                 String res = BinaryRunner.runVersion(this, "libmkvmerge.so") + "\n"
                         + BinaryRunner.runVersion(this, "libmkvextract.so") + "\n"
@@ -367,7 +609,7 @@ public class MainActivity extends AppCompatActivity {
         });
 
         new MaterialAlertDialogBuilder(this)
-                .setTitle("Guide & About")
+                .setTitle("Guide & Settings")
                 .setView(view)
                 .setNeutralButton("Permissions", (d, w) -> showWelcomeDialog())
                 .setPositiveButton(R.string.action_close, null)
@@ -378,17 +620,18 @@ public class MainActivity extends AppCompatActivity {
         View view = LayoutInflater.from(this).inflate(R.layout.dialog_history, null);
         TextView txtBody = view.findViewById(R.id.txtHistoryBody);
         List<ToolModels.HistoryEntry> list = PrefsAndGuide.getHistory(this);
-        if (list.isEmpty()) {
+        if (list == null || list.isEmpty()) {
             txtBody.setText("No jobs yet.");
         } else {
             SimpleDateFormat fmt = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US);
             StringBuilder sb = new StringBuilder();
             for (ToolModels.HistoryEntry h : list) {
+                if (h == null) continue;
                 sb.append('[').append(h.status).append("] ")
                         .append(fmt.format(new Date(h.timestamp))).append('\n')
                         .append(h.action).append('\n');
                 if (h.outputPath != null && !h.outputPath.isEmpty()) {
-                    sb.append(h.outputPath).append('\n');
+                    sb.append(StorageHelper.shortDisplayName(h.outputPath)).append('\n');
                 }
                 if (h.message != null && !h.message.isEmpty()) {
                     sb.append(h.message).append('\n');
@@ -440,6 +683,7 @@ public class MainActivity extends AppCompatActivity {
             if (selected.size() >= 2) {
                 txtWarn.setText("Checking codec compatibility…");
                 List<ToolModels.FileItem> snap = new ArrayList<>(selected);
+                if (executor == null || executor.isShutdown()) return;
                 executor.execute(() -> {
                     List<List<ToolModels.TrackInfo>> probed = new ArrayList<>();
                     for (ToolModels.FileItem fi : snap) {
@@ -480,7 +724,7 @@ public class MainActivity extends AppCompatActivity {
         refreshMergeUi.run();
 
         AlertDialog dialog = new MaterialAlertDialogBuilder(this)
-                .setTitle("Merge Episodes")
+                .setTitle("Merge Videos")
                 .setView(view)
                 .setPositiveButton(R.string.action_preview, null)
                 .setNegativeButton(R.string.action_cancel, null)
@@ -493,8 +737,11 @@ public class MainActivity extends AppCompatActivity {
             String outName = editOut.getText().toString().trim();
             if (outName.isEmpty()) outName = "Merged.mkv";
             if (!outName.toLowerCase(Locale.US).endsWith(".mkv")) outName += ".mkv";
-            File firstParent = new File(selected.get(0).path).getParentFile();
-            String outDir = firstParent != null ? firstParent.getAbsolutePath() : StorageHelper.DOWNLOAD_ROOT;
+            String outDir = StorageHelper.resolveOutputDir(StorageHelper.OUTPUT_DEFAULT_DIR, selected.get(0).path);
+            if (outDir == null || outDir.trim().isEmpty()) {
+                outDir = StorageHelper.OUTPUT_DEFAULT_DIR;
+            }
+            StorageHelper.ensureDir(outDir);
             String outPath = outDir + "/" + outName;
             long totalSize = 0L;
             List<String> paths = new ArrayList<>();
@@ -506,7 +753,9 @@ public class MainActivity extends AppCompatActivity {
                 Toast.makeText(this, "Insufficient storage space", Toast.LENGTH_LONG).show();
                 return;
             }
-            ArrayList<String> cmd = new ArrayList<>(CommandBuilder.buildMergeCommand(this, paths, outPath));
+            boolean flushOnClose = PrefsAndGuide.isFlushOnClose(this);
+            ArrayList<String> cmd = new ArrayList<>(
+                    CommandBuilder.buildMergeCommand(this, paths, outPath, flushOnClose));
             dialog.dismiss();
             showCommandPreview("Merge " + selected.size() + " Parts", cmd, outPath);
         }));
@@ -525,6 +774,7 @@ public class MainActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        dismissActiveFolderDialog();
         if (receiverRegistered) {
             try {
                 unregisterReceiver(jobReceiver);
@@ -536,11 +786,15 @@ public class MainActivity extends AppCompatActivity {
         super.onDestroy();
     }
 
+    private static int dp(Context ctx, int value) {
+        return Math.round(TypedValue.applyDimension(
+                TypedValue.COMPLEX_UNIT_DIP, value, ctx.getResources().getDisplayMetrics()));
+    }
+
     private static class FileAdapter extends RecyclerView.Adapter<FileAdapter.VH> {
         interface OnFileClick { void onClick(ToolModels.FileItem item); }
         private final List<ToolModels.FileItem> items;
         private final OnFileClick listener;
-        private final SimpleDateFormat fmt = new SimpleDateFormat("MMM d, yyyy", Locale.US);
 
         FileAdapter(List<ToolModels.FileItem> items, OnFileClick listener) {
             this.items = items;
@@ -557,14 +811,23 @@ public class MainActivity extends AppCompatActivity {
         @Override
         public void onBindViewHolder(@NonNull VH h, int position) {
             ToolModels.FileItem item = items.get(position);
-            String extLabel = item.ext.replace(".", "").toUpperCase(Locale.US);
+            String ext = item.ext != null ? item.ext : "";
+            String extLabel = ext.replace(".", "").toUpperCase(Locale.US);
             h.badge.setText(extLabel.isEmpty() ? "VID" : extLabel);
-            int colorRes = ".mp4".equals(item.ext) ? R.color.badge_mp4
-                    : (".webm".equals(item.ext) ? R.color.badge_webm : R.color.badge_mkv);
-            h.badge.setBackgroundColor(ContextCompat.getColor(h.itemView.getContext(), colorRes));
+            int colorRes = ".mp4".equalsIgnoreCase(ext) ? R.color.badge_mp4
+                    : (".webm".equalsIgnoreCase(ext) ? R.color.badge_webm : R.color.badge_mkv);
+            h.cardBadge.setCardBackgroundColor(ContextCompat.getColor(h.itemView.getContext(), colorRes));
             h.name.setText(item.name);
-            h.meta.setText(item.parentName + "  •  " + StorageHelper.formatSize(item.sizeBytes)
-                    + "  •  " + fmt.format(new Date(item.lastModified)));
+            h.sizePill.setText(StorageHelper.formatSize(item.sizeBytes));
+
+            String folderLabel = item.parentName;
+            if (item.path != null && !item.path.isEmpty()) {
+                File parent = new File(item.path).getParentFile();
+                if (parent != null) {
+                    folderLabel = StorageHelper.shortDisplayName(parent.getAbsolutePath());
+                }
+            }
+            h.folderPill.setText(folderLabel != null && !folderLabel.isEmpty() ? folderLabel : "Storage");
             h.itemView.setOnClickListener(v -> listener.onClick(item));
         }
 
@@ -574,14 +837,119 @@ public class MainActivity extends AppCompatActivity {
         }
 
         static class VH extends RecyclerView.ViewHolder {
+            final MaterialCardView cardBadge;
             final TextView badge;
             final TextView name;
-            final TextView meta;
+            final TextView sizePill;
+            final TextView folderPill;
+
             VH(@NonNull View v) {
                 super(v);
+                cardBadge = v.findViewById(R.id.cardContainerBadge);
                 badge = v.findViewById(R.id.txtContainerBadge);
                 name = v.findViewById(R.id.txtItemName);
-                meta = v.findViewById(R.id.txtItemMeta);
+                sizePill = v.findViewById(R.id.txtSizePill);
+                folderPill = v.findViewById(R.id.txtFolderPill);
+            }
+        }
+    }
+
+    private static class FolderBrowserAdapter extends RecyclerView.Adapter<FolderBrowserAdapter.VH> {
+        interface OnFolderClick { void onClick(StorageHelper.FolderInfo folder); }
+        private final List<StorageHelper.FolderInfo> items;
+        private final OnFolderClick listener;
+
+        FolderBrowserAdapter(List<StorageHelper.FolderInfo> items, OnFolderClick listener) {
+            this.items = items;
+            this.listener = listener;
+        }
+
+        @NonNull
+        @Override
+        public VH onCreateViewHolder(@NonNull ViewGroup parent, int viewType) {
+            Context ctx = parent.getContext();
+            MaterialCardView card = new MaterialCardView(ctx);
+            RecyclerView.LayoutParams cardLp = new RecyclerView.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            cardLp.setMargins(dp(ctx, 2), dp(ctx, 4), dp(ctx, 2), dp(ctx, 4));
+            card.setLayoutParams(cardLp);
+            card.setRadius(dp(ctx, 12));
+            card.setCardElevation(0f);
+            card.setStrokeWidth(dp(ctx, 1));
+            card.setClickable(true);
+            card.setFocusable(true);
+
+            LinearLayout row = new LinearLayout(ctx);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(ctx, 12), dp(ctx, 12), dp(ctx, 12), dp(ctx, 12));
+            FrameLayout.LayoutParams rowLp = new FrameLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            row.setLayoutParams(rowLp);
+
+            ImageView icon = new ImageView(ctx);
+            icon.setImageResource(android.R.drawable.ic_menu_agenda);
+            LinearLayout.LayoutParams iconLp = new LinearLayout.LayoutParams(dp(ctx, 24), dp(ctx, 24));
+            icon.setLayoutParams(iconLp);
+            row.addView(icon);
+
+            TextView title = new TextView(ctx);
+            title.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14);
+            title.setMaxLines(1);
+            title.setEllipsize(TextUtils.TruncateAt.END);
+            LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(
+                    0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+            titleLp.setMarginStart(dp(ctx, 12));
+            title.setLayoutParams(titleLp);
+            row.addView(title);
+
+            TextView badge = new TextView(ctx);
+            badge.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11);
+            badge.setTextColor(Color.WHITE);
+            badge.setPadding(dp(ctx, 8), dp(ctx, 3), dp(ctx, 8), dp(ctx, 3));
+            GradientDrawable pillBg = new GradientDrawable();
+            pillBg.setShape(GradientDrawable.RECTANGLE);
+            pillBg.setCornerRadius(dp(ctx, 10));
+            pillBg.setColor(ContextCompat.getColor(ctx, R.color.badge_mkv));
+            badge.setBackground(pillBg);
+            LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            badgeLp.setMarginStart(dp(ctx, 8));
+            badge.setLayoutParams(badgeLp);
+            row.addView(badge);
+
+            card.addView(row);
+            return new VH(card, title, badge);
+        }
+
+        @Override
+        public void onBindViewHolder(@NonNull VH h, int position) {
+            StorageHelper.FolderInfo info = items.get(position);
+            String label = (info.name != null && !info.name.isEmpty())
+                    ? info.name
+                    : StorageHelper.shortDisplayName(info.path);
+            h.title.setText(label);
+            if (info.videoCount > 0) {
+                h.badge.setVisibility(View.VISIBLE);
+                h.badge.setText(info.videoCount == 1 ? "1 video" : info.videoCount + " videos");
+            } else {
+                h.badge.setVisibility(View.GONE);
+            }
+            h.itemView.setOnClickListener(v -> listener.onClick(info));
+        }
+
+        @Override
+        public int getItemCount() {
+            return items.size();
+        }
+
+        static class VH extends RecyclerView.ViewHolder {
+            final TextView title;
+            final TextView badge;
+            VH(@NonNull View itemView, TextView title, TextView badge) {
+                super(itemView);
+                this.title = title;
+                this.badge = badge;
             }
         }
     }
