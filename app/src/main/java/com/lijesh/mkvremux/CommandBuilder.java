@@ -7,6 +7,7 @@ import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 
 public final class CommandBuilder {
 
@@ -20,13 +21,27 @@ public final class CommandBuilder {
             List<ToolModels.ExternalInput> externals,
             File chaptersFile
     ) {
+        return buildRemuxCommand(context, inputVideoPath, outputPath, tracks, externals, chaptersFile, false);
+    }
+
+    public static List<String> buildRemuxCommand(
+            Context context,
+            String inputVideoPath,
+            String outputPath,
+            List<ToolModels.TrackInfo> tracks,
+            List<ToolModels.ExternalInput> externals,
+            File chaptersFile,
+            boolean flushOnClose
+    ) {
         File bin = BinaryRunner.resolveBinary(context, "libmkvmerge.so");
         List<String> cmd = new ArrayList<>();
         cmd.add(bin != null ? bin.getAbsolutePath() : "libmkvmerge.so");
         cmd.add("-o");
         cmd.add(outputPath);
         cmd.add("--gui-mode");
-        cmd.add("--flush-on-close");
+        if (flushOnClose) {
+            cmd.add("--flush-on-close");
+        }
 
         if (chaptersFile != null && chaptersFile.exists()) {
             cmd.add("--no-chapters");
@@ -123,14 +138,48 @@ public final class CommandBuilder {
         ));
     }
 
+    public static List<String> buildBatchExtractCommand(
+            Context context,
+            String inputVideoPath,
+            Map<Integer, String> trackOutputs
+    ) {
+        if (trackOutputs == null || trackOutputs.isEmpty()) {
+            return new ArrayList<>();
+        }
+        File bin = BinaryRunner.resolveBinary(context, "libmkvextract.so");
+        List<String> cmd = new ArrayList<>();
+        cmd.add(bin != null ? bin.getAbsolutePath() : "libmkvextract.so");
+        cmd.add("--gui-mode");
+        cmd.add(inputVideoPath);
+        cmd.add("tracks");
+        for (Map.Entry<Integer, String> entry : trackOutputs.entrySet()) {
+            if (entry.getKey() == null || entry.getValue() == null || entry.getValue().trim().isEmpty()) {
+                continue;
+            }
+            cmd.add(entry.getKey() + ":" + entry.getValue().trim());
+        }
+        return cmd;
+    }
+
     public static List<String> buildMergeCommand(Context context, List<String> episodePaths, String outputPath) {
+        return buildMergeCommand(context, episodePaths, outputPath, false);
+    }
+
+    public static List<String> buildMergeCommand(
+            Context context,
+            List<String> episodePaths,
+            String outputPath,
+            boolean flushOnClose
+    ) {
         File bin = BinaryRunner.resolveBinary(context, "libmkvmerge.so");
         List<String> cmd = new ArrayList<>();
         cmd.add(bin != null ? bin.getAbsolutePath() : "libmkvmerge.so");
         cmd.add("-o");
         cmd.add(outputPath);
         cmd.add("--gui-mode");
-        cmd.add("--flush-on-close");
+        if (flushOnClose) {
+            cmd.add("--flush-on-close");
+        }
         for (int i = 0; i < episodePaths.size(); i++) {
             if (i > 0) cmd.add("+");
             cmd.add("-M");
@@ -166,6 +215,185 @@ public final class CommandBuilder {
         }
         sb.append(".mkv");
         return sb.toString();
+    }
+
+    public static String formatReadableSummary(List<String> cmd) {
+        if (cmd == null || cmd.isEmpty()) return "";
+        String tool = displayToolName(cmd.get(0));
+        List<String> lines = new ArrayList<>();
+        lines.add("Tool: " + tool);
+
+        boolean hasFlushOnClose = false;
+        boolean hasNoAudio = false;
+        boolean hasNoSub = false;
+        boolean hasChapters = false;
+        String outputPath = null;
+        String audioIds = null;
+        String subIds = null;
+        int mergeCount = 0;
+        List<String> extractSpecs = new ArrayList<>();
+        boolean inTracksMode = false;
+
+        for (int i = 1; i < cmd.size(); i++) {
+            String arg = cmd.get(i);
+            if (inTracksMode) {
+                extractSpecs.add(arg);
+                continue;
+            }
+            if ("-o".equals(arg) && i + 1 < cmd.size()) {
+                outputPath = cmd.get(++i);
+            } else if ("--flush-on-close".equals(arg)) {
+                hasFlushOnClose = true;
+            } else if ("-A".equals(arg)) {
+                hasNoAudio = true;
+            } else if ("-a".equals(arg) && i + 1 < cmd.size()) {
+                audioIds = cmd.get(++i);
+            } else if ("-S".equals(arg)) {
+                hasNoSub = true;
+            } else if ("-s".equals(arg) && i + 1 < cmd.size()) {
+                subIds = cmd.get(++i);
+            } else if ("--chapters".equals(arg) && i + 1 < cmd.size()) {
+                hasChapters = true;
+                i++;
+            } else if ("+".equals(arg)) {
+                mergeCount++;
+            } else if ("tracks".equals(arg) && tool.contains("mkvextract")) {
+                inTracksMode = true;
+            }
+        }
+
+        if (outputPath != null) {
+            lines.add("Output: " + StorageHelper.shortDisplayName(outputPath));
+        }
+        if (tool.contains("mkvextract") && !extractSpecs.isEmpty()) {
+            lines.add("Extract tracks: " + extractSpecs.size() + " (single pass)");
+            for (String spec : extractSpecs) {
+                int colon = spec.indexOf(':');
+                if (colon > 0 && colon < spec.length() - 1) {
+                    String tid = spec.substring(0, colon);
+                    String dest = spec.substring(colon + 1);
+                    lines.add("• Track " + tid + " → " + shortFileName(dest));
+                }
+            }
+        } else if (tool.contains("mkvpropedit") && hasChapters) {
+            lines.add("Action: Update chapters in place");
+        } else {
+            if (mergeCount > 0) {
+                lines.add("Mode: Append " + (mergeCount + 1) + " files");
+            }
+            if (hasNoAudio) {
+                lines.add("Audio: Remove all");
+            } else if (audioIds != null) {
+                lines.add("Audio tracks kept: " + audioIds);
+            }
+            if (hasNoSub) {
+                lines.add("Subtitles: Remove all");
+            } else if (subIds != null) {
+                lines.add("Subtitle tracks kept: " + subIds);
+            }
+            if (hasChapters) {
+                lines.add("Chapters: Replace from edited list");
+            }
+            lines.add("Disk flush on close: " + (hasFlushOnClose ? "On (extra-safe, slower)" : "Off (faster)"));
+        }
+
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < lines.size(); i++) {
+            if (i > 0) sb.append('\n');
+            sb.append(lines.get(i));
+        }
+        return sb.toString();
+    }
+
+    private static String displayToolName(String binaryArg) {
+        if (binaryArg == null || binaryArg.isEmpty()) return "mkvtoolnix";
+        String name = shortFileName(binaryArg);
+        if (name.startsWith("lib") && name.endsWith(".so") && name.length() > 6) {
+            return name.substring(3, name.length() - 3);
+        }
+        return name;
+    }
+
+    private static String shortFileName(String path) {
+        if (path == null || path.isEmpty()) return "";
+        int slash = path.lastIndexOf('/');
+        return slash >= 0 && slash < path.length() - 1 ? path.substring(slash + 1) : path;
+    }
+
+    public static List<String> tokenizeCommand(String rawCommand) {
+        List<String> tokens = new ArrayList<>();
+        if (rawCommand == null) return tokens;
+        StringBuilder current = new StringBuilder();
+        boolean inSingleQuote = false;
+        boolean inDoubleQuote = false;
+        boolean escaping = false;
+        boolean tokenStarted = false;
+
+        for (int i = 0; i < rawCommand.length(); i++) {
+            char ch = rawCommand.charAt(i);
+            if (escaping) {
+                current.append(ch);
+                escaping = false;
+                tokenStarted = true;
+                continue;
+            }
+            if (inSingleQuote) {
+                if (ch == '\'') {
+                    inSingleQuote = false;
+                } else {
+                    current.append(ch);
+                }
+                tokenStarted = true;
+                continue;
+            }
+            if (inDoubleQuote) {
+                if (ch == '\\' && i + 1 < rawCommand.length()) {
+                    char next = rawCommand.charAt(i + 1);
+                    if (next == '"' || next == '\\' || next == '$' || next == '`') {
+                        current.append(next);
+                        i++;
+                        tokenStarted = true;
+                        continue;
+                    }
+                }
+                if (ch == '"') {
+                    inDoubleQuote = false;
+                } else {
+                    current.append(ch);
+                }
+                tokenStarted = true;
+                continue;
+            }
+            if (ch == '\\') {
+                escaping = true;
+                tokenStarted = true;
+            } else if (ch == '\'') {
+                inSingleQuote = true;
+                tokenStarted = true;
+            } else if (ch == '"') {
+                inDoubleQuote = true;
+                tokenStarted = true;
+            } else if (Character.isWhitespace(ch)) {
+                if (tokenStarted) {
+                    tokens.add(current.toString());
+                    current.setLength(0);
+                    tokenStarted = false;
+                }
+            } else {
+                current.append(ch);
+                tokenStarted = true;
+            }
+        }
+        if (escaping) {
+            current.append('\\');
+        }
+        if (inSingleQuote || inDoubleQuote) {
+            throw new IllegalArgumentException("Unclosed quote in command.");
+        }
+        if (tokenStarted) {
+            tokens.add(current.toString());
+        }
+        return tokens;
     }
 
     public static String formatPreview(List<String> cmd) {
