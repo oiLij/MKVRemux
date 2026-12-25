@@ -1,8 +1,13 @@
 package com.lijesh.mkvremux;
 
+import android.content.ContentResolver;
 import android.content.Context;
+import android.database.Cursor;
 import android.media.MediaScannerConnection;
+import android.net.Uri;
 import android.os.StatFs;
+import android.provider.DocumentsContract;
+import android.provider.MediaStore;
 
 import java.io.BufferedWriter;
 import java.io.File;
@@ -12,6 +17,7 @@ import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
 import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
@@ -24,15 +30,19 @@ import java.util.regex.Pattern;
 
 public final class StorageHelper {
 
-    public static final String DOWNLOAD_ROOT = "/storage/emulated/0/Download";
+    public static final String STORAGE_ROOT = "/storage/emulated/0";
+    public static final String DOWNLOAD_ROOT = STORAGE_ROOT + "/Download";
+    public static final String MOVIES_ROOT = STORAGE_ROOT + "/Movies";
+    public static final String OUTPUT_DEFAULT_DIR = DOWNLOAD_ROOT + "/MKVRemux";
+    public static final String SAME_AS_SOURCE_LABEL = "Same as source";
+    public static final String DEFAULT_OUTPUT_LABEL = "Download/MKVRemux";
+
+    public static final String HIDDEN_AUDIO_TIP =
+            "Movie audio formats (.eac3, .ac3, .aac, .m4a, .mka, .dts, .thd, .opus) are shown; .mp3/.flac are hidden to avoid mismatches.";
 
     public static final List<String> SCAN_DIRS = Collections.unmodifiableList(Arrays.asList(
-            "/storage/emulated/0/Download/Ketch",
-            "/storage/emulated/0/Download/ADM",
-            "/storage/emulated/0/Download/1DM",
-            "/storage/emulated/0/Download/1DM/Videos",
-            "/storage/emulated/0/Download/1DM/Music",
-            "/storage/emulated/0/Download"
+            DOWNLOAD_ROOT,
+            MOVIES_ROOT
     ));
 
     public static final Set<String> VIDEO_EXTS = Collections.unmodifiableSet(new HashSet<>(Arrays.asList(
@@ -63,13 +73,22 @@ public final class StorageHelper {
         LANG_LABELS = Collections.unmodifiableMap(langs);
 
         Map<String, String> presets = new LinkedHashMap<>();
-        presets.put("ADM", "/storage/emulated/0/Download/ADM");
-        presets.put("Ketch", "/storage/emulated/0/Download/Ketch");
-        presets.put("1DM", "/storage/emulated/0/Download/1DM");
-        presets.put("Download", "/storage/emulated/0/Download");
+        presets.put(SAME_AS_SOURCE_LABEL, "");
+        presets.put(DEFAULT_OUTPUT_LABEL, OUTPUT_DEFAULT_DIR);
         presets.put("Browse", "");
-        presets.put("Custom", "");
         OUTPUT_PRESETS = Collections.unmodifiableMap(presets);
+    }
+
+    public static final class FolderInfo {
+        public final String name;
+        public final String path;
+        public final int videoCount;
+
+        public FolderInfo(String name, String path, int videoCount) {
+            this.name = name;
+            this.path = path;
+            this.videoCount = videoCount;
+        }
     }
 
     private static final Pattern TS_HMS = Pattern.compile("^(\\d{1,3}):(\\d{1,2}):(\\d{1,2})(?:\\.(\\d{1,3}))?$");
@@ -99,6 +118,195 @@ public final class StorageHelper {
             }
         }
         return out;
+    }
+
+    public static List<FolderInfo> discoverVideoFolders() {
+        return discoverVideoFolders(4);
+    }
+
+    public static List<FolderInfo> discoverVideoFolders(int maxDepth) {
+        List<FolderInfo> out = new ArrayList<>();
+        Set<String> seen = new HashSet<>();
+        for (String rootPath : SCAN_DIRS) {
+            File root = new File(rootPath);
+            if (!root.exists() || !root.isDirectory()) continue;
+            scanVideoFoldersRecursive(root, 0, Math.max(0, maxDepth), seen, out);
+        }
+        Collections.sort(out, new Comparator<FolderInfo>() {
+            @Override
+            public int compare(FolderInfo a, FolderInfo b) {
+                int byName = a.name.compareToIgnoreCase(b.name);
+                if (byName != 0) return byName;
+                return a.path.compareToIgnoreCase(b.path);
+            }
+        });
+        return out;
+    }
+
+    private static void scanVideoFoldersRecursive(
+            File dir,
+            int depth,
+            int maxDepth,
+            Set<String> seen,
+            List<FolderInfo> out
+    ) {
+        String abs = normalizePath(dir.getAbsolutePath());
+        if (!seen.add(abs)) return;
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        int videoCount = 0;
+        for (File c : children) {
+            if (c == null) continue;
+            if (c.isFile()) {
+                if (VIDEO_EXTS.contains(getExtension(c.getName()))) {
+                    videoCount++;
+                }
+            }
+        }
+        if (videoCount > 0) {
+            out.add(new FolderInfo(dir.getName(), abs, videoCount));
+        }
+        if (depth >= maxDepth) return;
+        for (File c : children) {
+            if (c == null || !c.isDirectory()) continue;
+            String n = c.getName();
+            if (n.startsWith(".")) continue;
+            scanVideoFoldersRecursive(c, depth + 1, maxDepth, seen, out);
+        }
+    }
+
+    public static List<FolderInfo> listChildDirsWithCounts(String dirPath) {
+        List<FolderInfo> out = new ArrayList<>();
+        if (dirPath == null || dirPath.trim().isEmpty()) return out;
+        File dir = new File(normalizePath(dirPath));
+        if (!dir.exists() || !dir.isDirectory()) return out;
+        File[] children = dir.listFiles();
+        if (children == null) return out;
+        for (File c : children) {
+            if (c == null || !c.isDirectory()) continue;
+            String n = c.getName();
+            if (n.startsWith(".")) continue;
+            out.add(new FolderInfo(n, normalizePath(c.getAbsolutePath()), countDirectVideos(c)));
+        }
+        Collections.sort(out, new Comparator<FolderInfo>() {
+            @Override
+            public int compare(FolderInfo a, FolderInfo b) {
+                return a.name.compareToIgnoreCase(b.name);
+            }
+        });
+        return out;
+    }
+
+    private static int countDirectVideos(File dir) {
+        File[] files = dir.listFiles();
+        if (files == null) return 0;
+        int count = 0;
+        for (File f : files) {
+            if (f != null && f.isFile() && VIDEO_EXTS.contains(getExtension(f.getName()))) {
+                count++;
+            }
+        }
+        return count;
+    }
+
+    public static String getParentFolder(String dirPath) {
+        if (dirPath == null || dirPath.trim().isEmpty()) return null;
+        String norm = normalizePath(dirPath);
+        if (STORAGE_ROOT.equals(norm) || "/".equals(norm)) return null;
+        File parent = new File(norm).getParentFile();
+        if (parent == null) return null;
+        String parentPath = normalizePath(parent.getAbsolutePath());
+        if (parentPath.length() < STORAGE_ROOT.length() && STORAGE_ROOT.startsWith(parentPath)) {
+            return null;
+        }
+        return parentPath;
+    }
+
+    public static String resolveOutputDir(String selectedOutputDir, String sourceFilePath) {
+        if (selectedOutputDir != null) {
+            String trimmed = selectedOutputDir.trim();
+            if (!trimmed.isEmpty() && !SAME_AS_SOURCE_LABEL.equals(trimmed)) {
+                return normalizePath(trimmed);
+            }
+        }
+        if (sourceFilePath != null && !sourceFilePath.trim().isEmpty()) {
+            File parent = new File(normalizePath(sourceFilePath)).getParentFile();
+            if (parent != null) {
+                return normalizePath(parent.getAbsolutePath());
+            }
+        }
+        return OUTPUT_DEFAULT_DIR;
+    }
+
+    public static String shortDisplayName(String path) {
+        if (path == null || path.trim().isEmpty()) return "";
+        String norm = normalizePath(path);
+        String prefix = STORAGE_ROOT + "/";
+        if (norm.startsWith(prefix)) {
+            return norm.substring(prefix.length());
+        }
+        if (STORAGE_ROOT.equals(norm)) {
+            return "Internal storage";
+        }
+        int slash = norm.lastIndexOf('/');
+        return slash >= 0 && slash < norm.length() - 1 ? norm.substring(slash + 1) : norm;
+    }
+
+    public static String resolveSafUriToPath(Context context, Uri uri) {
+        if (uri == null) return null;
+        String scheme = uri.getScheme();
+        if ("file".equalsIgnoreCase(scheme)) {
+            return uri.getPath();
+        }
+        if (!"content".equalsIgnoreCase(scheme)) {
+            return null;
+        }
+        try {
+            String authority = uri.getAuthority();
+            if ("com.android.externalstorage.documents".equals(authority)) {
+                String docId = null;
+                if (context != null && DocumentsContract.isDocumentUri(context, uri)) {
+                    docId = DocumentsContract.getDocumentId(uri);
+                } else if (DocumentsContract.isTreeUri(uri)) {
+                    docId = DocumentsContract.getTreeDocumentId(uri);
+                }
+                if (docId != null) {
+                    int colon = docId.indexOf(':');
+                    if (colon > 0) {
+                        String type = docId.substring(0, colon);
+                        String rel = docId.substring(colon + 1);
+                        if ("primary".equalsIgnoreCase(type)) {
+                            return rel.isEmpty() ? STORAGE_ROOT : normalizePath(STORAGE_ROOT + "/" + rel);
+                        }
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        if (context == null) return null;
+        Cursor cursor = null;
+        try {
+            ContentResolver cr = context.getContentResolver();
+            cursor = cr.query(uri, new String[]{MediaStore.MediaColumns.DATA}, null, null, null);
+            if (cursor != null && cursor.moveToFirst()) {
+                int idx = cursor.getColumnIndex(MediaStore.MediaColumns.DATA);
+                if (idx >= 0) {
+                    String data = cursor.getString(idx);
+                    if (data != null && !data.trim().isEmpty()) {
+                        return normalizePath(data);
+                    }
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (cursor != null) {
+                try {
+                    cursor.close();
+                } catch (Exception ignored) {
+                }
+            }
+        }
+        return null;
     }
 
     public static List<String> listDownloadSubdirs() {
