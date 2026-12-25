@@ -485,7 +485,7 @@ class Elf64Info:
                         if aux_pos + 8 > limit:
                             break
                         vda_name, vda_next = struct.unpack_from("<II", self.data, aux_pos)
-                        if vda_name != 0:
+                        if vda_name != 0 and (vd_flags & 0x1) == 0:
                             add_protected(
                                 str_sec["offset"],
                                 str_sec["size"],
