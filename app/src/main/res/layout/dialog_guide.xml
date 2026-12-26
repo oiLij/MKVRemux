@@ -31,6 +31,15 @@
                     android:text="Settings"
                     android:textAppearance="?attr/textAppearanceTitleSmall"
                     android:textStyle="bold" />
+                <com.google.android.material.button.MaterialButton
+                    android:id="@+id/btnGuideGrantAllFiles"
+                    style="@style/Widget.Material3.Button.TonalButton"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginBottom="10dp"
+                    android:text="Grant All Files Access"
+                    android:textAllCaps="false"
+                    android:visibility="gone" />
 
                 <com.google.android.material.materialswitch.MaterialSwitch
                     android:id="@+id/switchFlushOnClose"
