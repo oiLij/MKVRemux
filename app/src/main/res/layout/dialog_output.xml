@@ -1,5 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <ScrollView xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:app="http://schemas.android.com/apk/res-auto"
     android:layout_width="match_parent"
     android:layout_height="wrap_content">
 
@@ -15,25 +16,70 @@
             android:text="Output folder"
             android:textAppearance="?attr/textAppearanceLabelMedium" />
 
-        <Spinner
-            android:id="@+id/spinnerOutputPreset"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:layout_marginTop="4dp" />
-
-        <EditText
-            android:id="@+id/editCustomOutputDir"
+        <com.google.android.material.button.MaterialButtonToggleGroup
+            android:id="@+id/toggleOutputPreset"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
-            android:hint="Custom output directory"
-            android:inputType="textUri"
-            android:textSize="13sp" />
+            app:checkedButton="@id/btnOutSameAsSource"
+            app:selectionRequired="true"
+            app:singleSelection="true">
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnOutSameAsSource"
+                style="?attr/materialButtonOutlinedStyle"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="4dp"
+                android:text="Same as source"
+                android:textAllCaps="false"
+                android:textSize="11sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnOutDefaultDir"
+                style="?attr/materialButtonOutlinedStyle"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
+                android:layout_weight="1"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="4dp"
+                android:text="Download/MKVRemux"
+                android:textAllCaps="false"
+                android:textSize="10sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnOutBrowse"
+                style="?attr/materialButtonOutlinedStyle"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="12dp"
+                android:text="Browse"
+                android:textAllCaps="false"
+                android:textSize="11sp" />
+        </com.google.android.material.button.MaterialButtonToggleGroup>
+
+        <TextView
+            android:id="@+id/txtSelectedOutputFolder"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="8dp"
+            android:ellipsize="start"
+            android:maxLines="2"
+            android:textAppearance="?attr/textAppearanceBodySmall" />
 
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:layout_marginTop="10dp"
+            android:layout_marginTop="12dp"
             android:text="Output filename"
             android:textAppearance="?attr/textAppearanceLabelMedium" />
 
@@ -43,6 +89,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
             android:inputType="text"
+            android:maxLines="1"
             android:textSize="13sp" />
 
         <TextView
@@ -51,6 +98,16 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
             android:textAppearance="?attr/textAppearanceBodySmall" />
+
+        <TextView
+            android:id="@+id/txtOverwriteWarning"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="6dp"
+            android:text="A file with this name already exists and will be overwritten."
+            android:textAppearance="?attr/textAppearanceBodySmall"
+            android:textColor="@color/status_error"
+            android:visibility="gone" />
 
     </LinearLayout>
 </ScrollView>
