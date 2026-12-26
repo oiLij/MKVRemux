@@ -34,6 +34,7 @@ public final class StorageHelper {
     public static final String DOWNLOAD_ROOT = STORAGE_ROOT + "/Download";
     public static final String MOVIES_ROOT = STORAGE_ROOT + "/Movies";
     public static final String OUTPUT_DEFAULT_DIR = DOWNLOAD_ROOT + "/MKVRemux";
+    private static final String ANDROID_DATA_ROOT = STORAGE_ROOT + "/Android";
     public static final String SAME_AS_SOURCE_LABEL = "Same as source";
     public static final String DEFAULT_OUTPUT_LABEL = "Download/MKVRemux";
 
@@ -175,6 +176,30 @@ public final class StorageHelper {
         }
     }
 
+    public static List<FolderInfo> listChildDirsFast(String dirPath) {
+        List<FolderInfo> out = new ArrayList<>();
+        if (dirPath == null || dirPath.trim().isEmpty()) return out;
+        File dir = new File(normalizePath(dirPath));
+        if (!dir.exists() || !dir.isDirectory()) return out;
+        File[] children = dir.listFiles();
+        if (children == null) return out;
+        for (File c : children) {
+            if (c == null || !c.isDirectory()) continue;
+            String n = c.getName();
+            if (n == null || n.isEmpty() || n.startsWith(".")) continue;
+            String childPath = normalizePath(c.getAbsolutePath());
+            if (ANDROID_DATA_ROOT.equals(childPath)) continue;
+            out.add(new FolderInfo(n, childPath, -1));
+        }
+        Collections.sort(out, new Comparator<FolderInfo>() {
+            @Override
+            public int compare(FolderInfo a, FolderInfo b) {
+                return a.name.compareToIgnoreCase(b.name);
+            }
+        });
+        return out;
+    }
+
     public static List<FolderInfo> listChildDirsWithCounts(String dirPath) {
         List<FolderInfo> out = new ArrayList<>();
         if (dirPath == null || dirPath.trim().isEmpty()) return out;
@@ -185,8 +210,10 @@ public final class StorageHelper {
         for (File c : children) {
             if (c == null || !c.isDirectory()) continue;
             String n = c.getName();
-            if (n.startsWith(".")) continue;
-            out.add(new FolderInfo(n, normalizePath(c.getAbsolutePath()), countDirectVideos(c)));
+            if (n == null || n.isEmpty() || n.startsWith(".")) continue;
+            String childPath = normalizePath(c.getAbsolutePath());
+            if (ANDROID_DATA_ROOT.equals(childPath)) continue;
+            out.add(new FolderInfo(n, childPath, countDirectVideos(c)));
         }
         Collections.sort(out, new Comparator<FolderInfo>() {
             @Override
@@ -195,6 +222,13 @@ public final class StorageHelper {
             }
         });
         return out;
+    }
+
+    public static int countDirectVideos(String dirPath) {
+        if (dirPath == null || dirPath.trim().isEmpty()) return 0;
+        File dir = new File(normalizePath(dirPath));
+        if (!dir.exists() || !dir.isDirectory()) return 0;
+        return countDirectVideos(dir);
     }
 
     private static int countDirectVideos(File dir) {
@@ -279,6 +313,12 @@ public final class StorageHelper {
                             return rel.isEmpty() ? STORAGE_ROOT : normalizePath(STORAGE_ROOT + "/" + rel);
                         }
                     }
+                }
+            } else if ("com.android.providers.downloads.documents".equals(authority)
+                    && context != null && DocumentsContract.isDocumentUri(context, uri)) {
+                String docId = DocumentsContract.getDocumentId(uri);
+                if (docId != null && docId.startsWith("raw:")) {
+                    return normalizePath(docId.substring(4));
                 }
             }
         } catch (Exception ignored) {
