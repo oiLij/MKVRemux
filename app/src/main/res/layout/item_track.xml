@@ -5,30 +5,35 @@
     android:layout_height="wrap_content"
     android:layout_marginHorizontal="12dp"
     android:layout_marginVertical="4dp"
-    app:cardCornerRadius="10dp"
+    app:cardCornerRadius="12dp"
+    app:cardElevation="0dp"
     app:strokeWidth="1dp">
 
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical"
-        android:padding="10dp">
+        android:paddingHorizontal="8dp"
+        android:paddingVertical="8dp">
 
+        <!-- Main Compact Row -->
         <LinearLayout
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:gravity="center_vertical"
             android:orientation="horizontal">
 
-            <com.google.android.material.materialswitch.MaterialSwitch
-                android:id="@+id/switchKeep"
+            <CheckBox
+                android:id="@+id/checkTrackSelect"
                 android:layout_width="wrap_content"
-                android:layout_height="wrap_content" />
+                android:layout_height="wrap_content"
+                android:minWidth="0dp"
+                android:minHeight="0dp" />
 
             <LinearLayout
                 android:layout_width="0dp"
                 android:layout_height="wrap_content"
-                android:layout_marginStart="8dp"
+                android:layout_marginStart="6dp"
                 android:layout_weight="1"
                 android:orientation="vertical">
 
@@ -36,31 +41,59 @@
                     android:id="@+id/txtTrackTitle"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
+                    android:ellipsize="end"
+                    android:maxLines="1"
                     android:textAppearance="?attr/textAppearanceBodyMedium"
                     android:textStyle="bold" />
 
-                <TextView
-                    android:id="@+id/txtTrackPills"
+                <HorizontalScrollView
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
-                    android:textAppearance="?attr/textAppearanceBodySmall" />
+                    android:layout_marginTop="4dp"
+                    android:scrollbars="none">
+
+                    <LinearLayout
+                        android:id="@+id/layoutTrackPills"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:gravity="center_vertical"
+                        android:orientation="horizontal" />
+                </HorizontalScrollView>
             </LinearLayout>
 
-            <RadioButton
-                android:id="@+id/radioDefault"
-                android:layout_width="wrap_content"
-                android:layout_height="wrap_content"
-                android:text="Def"
-                android:textSize="11sp" />
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnTrackDefault"
+                style="@style/Widget.Material3.Button.TextButton"
+                android:layout_width="38dp"
+                android:layout_height="38dp"
+                android:contentDescription="Set Default"
+                android:insetTop="0dp"
+                android:insetBottom="0dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="0dp"
+                android:text="☆"
+                android:textSize="18sp" />
+
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnTrackEdit"
+                style="@style/Widget.Material3.Button.IconButton"
+                android:layout_width="38dp"
+                android:layout_height="38dp"
+                android:contentDescription="Track Options"
+                app:icon="@android:drawable/ic_menu_edit"
+                app:iconGravity="textStart"
+                app:iconPadding="0dp" />
         </LinearLayout>
 
+        <!-- Collapsible Sync Delay Row (hidden outside Sync mode) -->
         <LinearLayout
             android:id="@+id/layoutDelayRow"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="6dp"
             android:gravity="center_vertical"
-            android:orientation="horizontal">
+            android:orientation="horizontal"
+            android:visibility="gone">
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnDelayM500"
@@ -68,7 +101,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="36dp"
                 android:minWidth="0dp"
-                android:paddingHorizontal="6dp"
+                android:paddingHorizontal="5dp"
                 android:text="-500"
                 android:textSize="11sp" />
 
@@ -78,19 +111,19 @@
                 android:layout_width="wrap_content"
                 android:layout_height="36dp"
                 android:minWidth="0dp"
-                android:paddingHorizontal="6dp"
+                android:paddingHorizontal="5dp"
                 android:text="-100"
                 android:textSize="11sp" />
 
-            <EditText
-                android:id="@+id/editDelayMs"
-                android:layout_width="0dp"
-                android:layout_height="wrap_content"
-                android:layout_weight="1"
-                android:gravity="center"
-                android:hint="0 ms"
-                android:inputType="numberSigned"
-                android:textSize="12sp" />
+            <com.google.android.material.button.MaterialButton
+                android:id="@+id/btnDelayZero"
+                style="@style/Widget.Material3.Button.TonalButton"
+                android:layout_width="wrap_content"
+                android:layout_height="34dp"
+                android:minWidth="0dp"
+                android:paddingHorizontal="8dp"
+                android:text="0"
+                android:textSize="11sp" />
 
             <com.google.android.material.button.MaterialButton
                 android:id="@+id/btnDelayP100"
@@ -98,7 +131,7 @@
                 android:layout_width="wrap_content"
                 android:layout_height="36dp"
                 android:minWidth="0dp"
-                android:paddingHorizontal="6dp"
+                android:paddingHorizontal="5dp"
                 android:text="+100"
                 android:textSize="11sp" />
 
@@ -108,21 +141,21 @@
                 android:layout_width="wrap_content"
                 android:layout_height="36dp"
                 android:minWidth="0dp"
-                android:paddingHorizontal="6dp"
+                android:paddingHorizontal="5dp"
                 android:text="+500"
                 android:textSize="11sp" />
 
-            <com.google.android.material.button.MaterialButton
-                android:id="@+id/btnExtractTrack"
-                style="@style/Widget.Material3.Button.TonalButton"
-                android:layout_width="wrap_content"
-                android:layout_height="36dp"
+            <EditText
+                android:id="@+id/editDelayMs"
+                android:layout_width="0dp"
+                android:layout_height="wrap_content"
                 android:layout_marginStart="4dp"
-                android:minWidth="0dp"
-                android:paddingHorizontal="8dp"
-                android:text="Extract"
-                android:textAllCaps="false"
-                android:textSize="11sp" />
+                android:layout_weight="1"
+                android:gravity="center"
+                android:hint="ms"
+                android:inputType="numberSigned"
+                android:maxLines="1"
+                android:textSize="12sp" />
         </LinearLayout>
     </LinearLayout>
 
