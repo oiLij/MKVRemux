@@ -121,6 +121,68 @@ public final class StorageHelper {
         return out;
     }
 
+    public static List<ToolModels.FileItem> listFilesRecursive(Set<String> exts, List<String> customDirs) {
+        return listFilesRecursive(exts, customDirs, 4);
+    }
+
+    public static List<ToolModels.FileItem> listFilesRecursive(Set<String> exts, List<String> customDirs, int maxDepth) {
+        List<ToolModels.FileItem> out = new ArrayList<>();
+        Set<String> seenDirs = new HashSet<>();
+        Set<String> seenFiles = new HashSet<>();
+        List<String> dirs = (customDirs != null && !customDirs.isEmpty()) ? customDirs : SCAN_DIRS;
+        int clampedDepth = Math.max(0, maxDepth);
+        for (String d : dirs) {
+            if (d == null || d.trim().isEmpty()) continue;
+            String norm = normalizePath(d);
+            if (isSkippedSystemDir(norm)) continue;
+            File dir = new File(norm);
+            if (!dir.exists() || !dir.isDirectory()) continue;
+            scanFilesRecursive(dir, 0, clampedDepth, exts, seenDirs, seenFiles, out);
+        }
+        return out;
+    }
+
+    private static boolean isSkippedSystemDir(String normPath) {
+        if (normPath == null || normPath.isEmpty()) return true;
+        return ANDROID_DATA_ROOT.equals(normPath) || normPath.startsWith(ANDROID_DATA_ROOT + "/");
+    }
+
+    private static void scanFilesRecursive(
+            File dir,
+            int depth,
+            int maxDepth,
+            Set<String> exts,
+            Set<String> seenDirs,
+            Set<String> seenFiles,
+            List<ToolModels.FileItem> out
+    ) {
+        String absDir = normalizePath(dir.getAbsolutePath());
+        if (isSkippedSystemDir(absDir)) return;
+        if (!seenDirs.add(absDir)) return;
+        File[] children = dir.listFiles();
+        if (children == null) return;
+        for (File c : children) {
+            if (c == null || !c.isFile()) continue;
+            String name = c.getName();
+            if (name == null || name.isEmpty() || name.startsWith(".")) continue;
+            String ext = getExtension(name);
+            if (exts != null && !exts.contains(ext)) continue;
+            String absPath = normalizePath(c.getAbsolutePath());
+            if (!seenFiles.add(absPath)) continue;
+            String parentName = c.getParentFile() != null ? c.getParentFile().getName() : "";
+            out.add(new ToolModels.FileItem(absPath, name, parentName, c.length(), c.lastModified(), ext));
+        }
+        if (depth >= maxDepth) return;
+        for (File c : children) {
+            if (c == null || !c.isDirectory()) continue;
+            String n = c.getName();
+            if (n == null || n.isEmpty() || n.startsWith(".")) continue;
+            String childAbs = normalizePath(c.getAbsolutePath());
+            if (isSkippedSystemDir(childAbs)) continue;
+            scanFilesRecursive(c, depth + 1, maxDepth, exts, seenDirs, seenFiles, out);
+        }
+    }
+
     public static List<FolderInfo> discoverVideoFolders() {
         return discoverVideoFolders(4);
     }
@@ -152,6 +214,7 @@ public final class StorageHelper {
             List<FolderInfo> out
     ) {
         String abs = normalizePath(dir.getAbsolutePath());
+        if (isSkippedSystemDir(abs)) return;
         if (!seen.add(abs)) return;
         File[] children = dir.listFiles();
         if (children == null) return;
@@ -171,7 +234,9 @@ public final class StorageHelper {
         for (File c : children) {
             if (c == null || !c.isDirectory()) continue;
             String n = c.getName();
-            if (n.startsWith(".")) continue;
+            if (n == null || n.isEmpty() || n.startsWith(".")) continue;
+            String childAbs = normalizePath(c.getAbsolutePath());
+            if (isSkippedSystemDir(childAbs)) continue;
             scanVideoFoldersRecursive(c, depth + 1, maxDepth, seen, out);
         }
     }
@@ -188,7 +253,7 @@ public final class StorageHelper {
             String n = c.getName();
             if (n == null || n.isEmpty() || n.startsWith(".")) continue;
             String childPath = normalizePath(c.getAbsolutePath());
-            if (ANDROID_DATA_ROOT.equals(childPath)) continue;
+            if (isSkippedSystemDir(childPath)) continue;
             out.add(new FolderInfo(n, childPath, -1));
         }
         Collections.sort(out, new Comparator<FolderInfo>() {
@@ -212,13 +277,41 @@ public final class StorageHelper {
             String n = c.getName();
             if (n == null || n.isEmpty() || n.startsWith(".")) continue;
             String childPath = normalizePath(c.getAbsolutePath());
-            if (ANDROID_DATA_ROOT.equals(childPath)) continue;
+            if (isSkippedSystemDir(childPath)) continue;
             out.add(new FolderInfo(n, childPath, countDirectVideos(c)));
         }
         Collections.sort(out, new Comparator<FolderInfo>() {
             @Override
             public int compare(FolderInfo a, FolderInfo b) {
                 return a.name.compareToIgnoreCase(b.name);
+            }
+        });
+        return out;
+    }
+
+    public static List<File> listDirectVideos(String dirPath) {
+        List<File> out = new ArrayList<>();
+        if (dirPath == null || dirPath.trim().isEmpty()) return out;
+        File dir = new File(normalizePath(dirPath));
+        if (!dir.exists() || !dir.isDirectory()) return out;
+        File[] files = dir.listFiles();
+        if (files == null) return out;
+        for (File f : files) {
+            if (f == null || !f.isFile()) continue;
+            String name = f.getName();
+            if (name == null || name.isEmpty() || name.startsWith(".")) continue;
+            if (VIDEO_EXTS.contains(getExtension(name))) {
+                out.add(f);
+            }
+        }
+        Collections.sort(out, new Comparator<File>() {
+            @Override
+            public int compare(File a, File b) {
+                String na = a.getName() != null ? a.getName() : "";
+                String nb = b.getName() != null ? b.getName() : "";
+                int byName = na.compareToIgnoreCase(nb);
+                if (byName != 0) return byName;
+                return a.getAbsolutePath().compareToIgnoreCase(b.getAbsolutePath());
             }
         });
         return out;
