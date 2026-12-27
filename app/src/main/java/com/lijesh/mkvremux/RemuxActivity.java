@@ -24,6 +24,7 @@ import android.widget.EditText;
 import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
+import android.widget.ScrollView;
 import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
@@ -41,14 +42,18 @@ import com.google.android.material.card.MaterialCardView;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.materialswitch.MaterialSwitch;
 import com.google.android.material.progressindicator.LinearProgressIndicator;
+import com.google.android.material.textfield.MaterialAutoCompleteTextView;
+import com.google.android.material.textfield.TextInputEditText;
 
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.HashSet;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
@@ -60,24 +65,30 @@ public class RemuxActivity extends AppCompatActivity {
 
     public static final String EXTRA_VIDEO_PATH = "extra_video_path";
 
+    private static final List<String> COMMON_LANGS = Arrays.asList(
+            "und", "tam", "eng", "mal", "hin", "tel", "kan", "jpn", "kor"
+    );
+
     private enum StudioMode {
         TRACKS,
-        EXTRACT,
-        SYNC,
-        CHAPTERS
+        TRIM,
+        CHAPTERS,
+        INFO
     }
 
     private String videoPath = "";
     private File videoFile;
+    private long probedDurationNs = 0L;
     private StudioMode activeMode = StudioMode.TRACKS;
     private final List<ToolModels.TrackInfo> tracks = new ArrayList<>();
-    private final Set<Integer> extractSelectedIds = new HashSet<>();
+    private final Set<Integer> expandedTrackIds = new HashSet<>();
     private final List<ToolModels.ExternalInput> externals = new ArrayList<>();
     private final List<ToolModels.ChapterEntry> chapters = new ArrayList<>();
     private boolean chaptersInPlace = true;
 
     private String chosenOutputDir = "";
     private String chosenOutputName = "";
+    private boolean customOutputName = false;
 
     private TextView txtFileName;
     private TextView txtFileMeta;
@@ -86,7 +97,16 @@ public class RemuxActivity extends AppCompatActivity {
     private TextView txtProbeError;
     private TextView txtExternalSummary;
     private RecyclerView recyclerTracks;
+    private ScrollView trimContainer;
+    private MaterialSwitch switchEnableTrim;
+    private TextInputEditText editTrimStart;
+    private TextInputEditText editTrimEnd;
+    private TextInputEditText editTrimExtraRanges;
+    private MaterialButton btnAddTrimRange;
+    private ScrollView infoContainer;
+    private TextView txtMediaInfo;
     private MaterialButton btnAddExternal;
+    private MaterialButton btnExtractChecked;
     private MaterialButton btnRunRemux;
     private TrackAdapter trackAdapter;
 
@@ -128,7 +148,16 @@ public class RemuxActivity extends AppCompatActivity {
         txtProbeError = findViewById(R.id.txtProbeError);
         txtExternalSummary = findViewById(R.id.txtExternalSummary);
         recyclerTracks = findViewById(R.id.recyclerTracks);
+        trimContainer = findViewById(R.id.trimContainer);
+        switchEnableTrim = findViewById(R.id.switchEnableTrim);
+        editTrimStart = findViewById(R.id.editTrimStart);
+        editTrimEnd = findViewById(R.id.editTrimEnd);
+        editTrimExtraRanges = findViewById(R.id.editTrimExtraRanges);
+        btnAddTrimRange = findViewById(R.id.btnAddTrimRange);
+        infoContainer = findViewById(R.id.infoContainer);
+        txtMediaInfo = findViewById(R.id.txtMediaInfo);
         btnAddExternal = findViewById(R.id.btnAddExternal);
+        btnExtractChecked = findViewById(R.id.btnExtractChecked);
         btnRunRemux = findViewById(R.id.btnRunRemux);
 
         txtFileName.setText(videoFile.getName());
@@ -136,18 +165,32 @@ public class RemuxActivity extends AppCompatActivity {
         txtFileMeta.setText("Size: " + StorageHelper.formatSize(videoFile.length())
                 + "  •  Free: " + (avail >= 0 ? StorageHelper.formatSize(avail) : "Unknown"));
 
+        List<String> langOptions = buildLanguageOptions();
         recyclerTracks.setLayoutManager(new LinearLayoutManager(this));
         trackAdapter = new TrackAdapter(
                 tracks,
-                extractSelectedIds,
-                this::handleDefaultSelected,
-                this::showTrackOptionsDialog
+                expandedTrackIds,
+                langOptions,
+                this::handleDefaultChanged,
+                this::startSingleTrackExtractConfirm
         );
         recyclerTracks.setAdapter(trackAdapter);
 
         findViewById(R.id.btnBack).setOnClickListener(v -> finish());
         btnAddExternal.setOnClickListener(v -> showAddExternalDialog());
+        btnExtractChecked.setOnClickListener(v -> startBatchExtractConfirm());
         btnRunRemux.setOnClickListener(v -> onPrimaryActionClicked());
+
+        btnAddTrimRange.setOnClickListener(v -> {
+            if (editTrimExtraRanges == null) return;
+            String cur = editTrimExtraRanges.getText() != null ? editTrimExtraRanges.getText().toString().trim() : "";
+            String addition = cur.isEmpty() ? "+00:00:00-00:00:00" : (cur + ",+00:00:00-00:00:00");
+            editTrimExtraRanges.setText(addition);
+            editTrimExtraRanges.setSelection(addition.length());
+            if (switchEnableTrim != null && !switchEnableTrim.isChecked()) {
+                switchEnableTrim.setChecked(true);
+            }
+        });
 
         setupModeToggle();
 
@@ -156,7 +199,16 @@ public class RemuxActivity extends AppCompatActivity {
         receiverRegistered = true;
 
         updateModeUi(StudioMode.TRACKS);
+        refreshMediaInfo();
         probeVideo();
+    }
+
+    private List<String> buildLanguageOptions() {
+        Set<String> set = new LinkedHashSet<>(COMMON_LANGS);
+        if (StorageHelper.LANG_LABELS != null) {
+            set.addAll(StorageHelper.LANG_LABELS.keySet());
+        }
+        return new ArrayList<>(set);
     }
 
     private void setupModeToggle() {
@@ -165,39 +217,98 @@ public class RemuxActivity extends AppCompatActivity {
             if (!isChecked) return;
             if (checkedId == R.id.btnModeTracks) {
                 updateModeUi(StudioMode.TRACKS);
-            } else if (checkedId == R.id.btnModeExtract) {
-                updateModeUi(StudioMode.EXTRACT);
-            } else if (checkedId == R.id.btnModeSync) {
-                updateModeUi(StudioMode.SYNC);
+            } else if (checkedId == R.id.btnModeTrim) {
+                updateModeUi(StudioMode.TRIM);
             } else if (checkedId == R.id.btnModeChapters) {
                 updateModeUi(StudioMode.CHAPTERS);
                 showChaptersDialog();
+            } else if (checkedId == R.id.btnModeInfo) {
+                updateModeUi(StudioMode.INFO);
             }
         });
     }
 
     private void updateModeUi(StudioMode mode) {
         activeMode = mode;
-        trackAdapter.setMode(mode);
-        trackAdapter.notifyDataSetChanged();
 
         if (mode == StudioMode.TRACKS) {
-            txtModeHint.setText("Check tracks to keep, star Default, or tap edit for details.");
+            txtModeHint.setText("Check tracks to keep, tap Settings to edit inline, or Extract any track.");
+            recyclerTracks.setVisibility(View.VISIBLE);
+            trimContainer.setVisibility(View.GONE);
+            infoContainer.setVisibility(View.GONE);
             btnAddExternal.setVisibility(View.VISIBLE);
+            btnExtractChecked.setVisibility(View.VISIBLE);
             btnRunRemux.setText("Review & Run");
-        } else if (mode == StudioMode.EXTRACT) {
-            txtModeHint.setText("Check audio or subtitle tracks to extract in a single pass.");
+        } else if (mode == StudioMode.TRIM) {
+            txtModeHint.setText("Lossless keyframe trim via mkvmerge --split parts:. Combine with Tracks selection.");
+            recyclerTracks.setVisibility(View.GONE);
+            trimContainer.setVisibility(View.VISIBLE);
+            infoContainer.setVisibility(View.GONE);
             btnAddExternal.setVisibility(View.GONE);
-            btnRunRemux.setText("Extract Selected");
-        } else if (mode == StudioMode.SYNC) {
-            txtModeHint.setText("Adjust audio/subtitle delay (ms) with quick buttons or exact value.");
-            btnAddExternal.setVisibility(View.GONE);
+            btnExtractChecked.setVisibility(View.GONE);
             btnRunRemux.setText("Review & Run");
-        } else {
+        } else if (mode == StudioMode.CHAPTERS) {
             txtModeHint.setText("Edit chapters and toggle <1s in-place update for MKV files.");
+            recyclerTracks.setVisibility(View.VISIBLE);
+            trimContainer.setVisibility(View.GONE);
+            infoContainer.setVisibility(View.GONE);
             btnAddExternal.setVisibility(View.GONE);
+            btnExtractChecked.setVisibility(View.GONE);
             btnRunRemux.setText(chapters.isEmpty() ? "Edit Chapters" : "Apply Chapters");
+        } else {
+            txtModeHint.setText("Container & track inspection details (long-press to copy).");
+            recyclerTracks.setVisibility(View.GONE);
+            trimContainer.setVisibility(View.GONE);
+            infoContainer.setVisibility(View.VISIBLE);
+            btnAddExternal.setVisibility(View.GONE);
+            btnExtractChecked.setVisibility(View.GONE);
+            btnRunRemux.setText("Review & Run");
+            refreshMediaInfo();
         }
+    }
+
+    private void refreshMediaInfo() {
+        if (txtMediaInfo == null || videoFile == null) return;
+        StringBuilder sb = new StringBuilder();
+        sb.append("CONTAINER\n");
+        sb.append("Path     : ").append(videoFile.getAbsolutePath()).append('\n');
+        sb.append("Size     : ").append(StorageHelper.formatSize(videoFile.length())).append('\n');
+        sb.append("Duration : ").append(probedDurationNs > 0 ? TrackParser.formatDuration(probedDurationNs) : "Unknown").append('\n');
+        sb.append("Tracks   : ").append(tracks.size()).append('\n');
+
+        if (!tracks.isEmpty()) {
+            sb.append("\nTRACKS\n");
+            for (ToolModels.TrackInfo t : tracks) {
+                sb.append("#").append(t.id)
+                        .append("  [").append(formatTrackTypeLabel(t.type).toUpperCase(Locale.US)).append("]  ")
+                        .append(t.codec != null && !t.codec.isEmpty() ? t.codec : "unknown");
+                if (t.width > 0 && t.height > 0) {
+                    sb.append("  ").append(t.width).append("x").append(t.height);
+                }
+                if (t.channels > 0) {
+                    sb.append("  ").append(t.channels).append("ch");
+                }
+                if (t.bitrate > 0) {
+                    sb.append("  ").append(t.bitrate / 1000L).append(" kbps");
+                }
+                sb.append('\n');
+
+                sb.append("    Lang: ").append(t.lang != null && !t.lang.isEmpty() ? t.lang : "und");
+                if (t.title != null && !t.title.trim().isEmpty()) {
+                    sb.append("  |  Title: ").append(t.title.trim());
+                }
+                List<String> flags = new ArrayList<>();
+                if (t.setDefault || t.isDefault) flags.add("DEFAULT");
+                if (t.isForced) flags.add("FORCED");
+                if (t.delayMs != 0) flags.add("SYNC " + (t.delayMs > 0 ? "+" : "") + t.delayMs + "ms");
+                if (!t.keep) flags.add("UNCHECKED");
+                if (!flags.isEmpty()) {
+                    sb.append("  |  Flags: ").append(TextUtils.join(", ", flags));
+                }
+                sb.append('\n');
+            }
+        }
+        txtMediaInfo.setText(sb.toString().trim());
     }
 
     private void probeVideo() {
@@ -219,109 +330,42 @@ public class RemuxActivity extends AppCompatActivity {
                     txtProbeError.setText(res.error);
                     return;
                 }
+                probedDurationNs = res.durationNs;
                 tracks.clear();
-                if (res.tracks != null) tracks.addAll(res.tracks);
-                extractSelectedIds.clear();
+                if (res.tracks != null) {
+                    for (ToolModels.TrackInfo t : res.tracks) {
+                        if (t != null) {
+                            t.setDefault = t.isDefault;
+                            tracks.add(t);
+                        }
+                    }
+                }
+                expandedTrackIds.clear();
                 trackAdapter.notifyDataSetChanged();
                 File parent = videoFile.getParentFile();
                 long avail = StorageHelper.getAvailableBytes(parent != null ? parent.getAbsolutePath() : StorageHelper.DOWNLOAD_ROOT);
                 txtFileMeta.setText("Duration: " + TrackParser.formatDuration(res.durationNs)
                         + "  •  Size: " + StorageHelper.formatSize(videoFile.length())
                         + "  •  Free: " + (avail >= 0 ? StorageHelper.formatSize(avail) : "Unknown"));
+                refreshMediaInfo();
             });
         });
     }
 
-    private void handleDefaultSelected(ToolModels.TrackInfo chosen) {
+    private void handleDefaultChanged(ToolModels.TrackInfo chosen, boolean makeDefault) {
         if (chosen == null || chosen.type == null) return;
-        for (ToolModels.TrackInfo t : tracks) {
-            if (t.type != null && t.type.equalsIgnoreCase(chosen.type)) {
-                t.setDefault = (t.id == chosen.id);
+        if (makeDefault) {
+            for (ToolModels.TrackInfo t : tracks) {
+                if (t.type != null && t.type.equalsIgnoreCase(chosen.type)) {
+                    t.setDefault = (t.id == chosen.id);
+                    t.isDefault = t.setDefault;
+                }
             }
+        } else {
+            chosen.setDefault = false;
+            chosen.isDefault = false;
         }
         trackAdapter.notifyDataSetChanged();
-    }
-
-    private void showTrackOptionsDialog(ToolModels.TrackInfo track) {
-        if (track == null) return;
-        View view = LayoutInflater.from(this).inflate(R.layout.dialog_track_options, null);
-        TextView txtHeader = view.findViewById(R.id.txtTrackOptHeader);
-        EditText editTitle = view.findViewById(R.id.editTrackOptTitle);
-        Spinner spLang = view.findViewById(R.id.spinnerTrackOptLang);
-        EditText editCustomLang = view.findViewById(R.id.editTrackOptCustomLang);
-        MaterialSwitch switchDefault = view.findViewById(R.id.switchTrackOptDefault);
-        EditText editDelay = view.findViewById(R.id.editTrackOptDelay);
-
-        String typeLabel = formatTrackTypeLabel(track.type);
-        txtHeader.setText("#" + track.id + "  " + typeLabel + "  •  " + track.codec);
-        editTitle.setText(track.title != null ? track.title : "");
-
-        List<String> langKeys = new ArrayList<>(StorageHelper.LANG_LABELS.keySet());
-        if (!langKeys.contains("und")) langKeys.add(0, "und");
-        spLang.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, langKeys));
-        int langPos = track.lang != null ? langKeys.indexOf(track.lang.toLowerCase(Locale.US)) : -1;
-        if (langPos >= 0) {
-            spLang.setSelection(langPos);
-        } else if (track.lang != null && !track.lang.trim().isEmpty()) {
-            editCustomLang.setText(track.lang);
-        }
-
-        boolean isAudioOrSub = "audio".equalsIgnoreCase(track.type) || "subtitles".equalsIgnoreCase(track.type);
-        switchDefault.setEnabled(isAudioOrSub);
-        switchDefault.setChecked(track.setDefault || track.isDefault);
-        editDelay.setEnabled(isAudioOrSub);
-        editDelay.setText(String.valueOf(track.delayMs));
-
-        int[] workingDelay = new int[]{track.delayMs};
-        view.findViewById(R.id.btnOptDelayM500).setOnClickListener(v -> {
-            workingDelay[0] = parseDelay(editDelay.getText().toString()) - 500;
-            editDelay.setText(String.valueOf(workingDelay[0]));
-        });
-        view.findViewById(R.id.btnOptDelayM100).setOnClickListener(v -> {
-            workingDelay[0] = parseDelay(editDelay.getText().toString()) - 100;
-            editDelay.setText(String.valueOf(workingDelay[0]));
-        });
-        view.findViewById(R.id.btnOptDelay0).setOnClickListener(v -> {
-            workingDelay[0] = 0;
-            editDelay.setText("0");
-        });
-        view.findViewById(R.id.btnOptDelayP100).setOnClickListener(v -> {
-            workingDelay[0] = parseDelay(editDelay.getText().toString()) + 100;
-            editDelay.setText(String.valueOf(workingDelay[0]));
-        });
-        view.findViewById(R.id.btnOptDelayP500).setOnClickListener(v -> {
-            workingDelay[0] = parseDelay(editDelay.getText().toString()) + 500;
-            editDelay.setText(String.valueOf(workingDelay[0]));
-        });
-
-        new MaterialAlertDialogBuilder(this)
-                .setTitle("Track Options")
-                .setView(view)
-                .setPositiveButton("Apply", (d, w) -> {
-                    track.title = editTitle.getText().toString().trim();
-                    String customLang = editCustomLang.getText().toString().trim().toLowerCase(Locale.US);
-                    if (!customLang.isEmpty()) {
-                        track.lang = customLang;
-                    } else if (spLang.getSelectedItem() != null) {
-                        track.lang = String.valueOf(spLang.getSelectedItem());
-                    }
-                    if (isAudioOrSub) {
-                        track.delayMs = parseDelay(editDelay.getText().toString());
-                        boolean wantDefault = switchDefault.isChecked();
-                        if (wantDefault) {
-                            for (ToolModels.TrackInfo other : tracks) {
-                                if (other.type != null && other.type.equalsIgnoreCase(track.type)) {
-                                    other.setDefault = (other.id == track.id);
-                                }
-                            }
-                        } else {
-                            track.setDefault = false;
-                        }
-                    }
-                    trackAdapter.notifyDataSetChanged();
-                })
-                .setNegativeButton(R.string.action_cancel, null)
-                .show();
     }
 
     private static int parseDelay(String raw) {
@@ -498,10 +542,6 @@ public class RemuxActivity extends AppCompatActivity {
     }
 
     private void onPrimaryActionClicked() {
-        if (activeMode == StudioMode.EXTRACT) {
-            startBatchExtractConfirm();
-            return;
-        }
         if (activeMode == StudioMode.CHAPTERS) {
             if (chapters.isEmpty()) {
                 showChaptersDialog();
@@ -517,7 +557,8 @@ public class RemuxActivity extends AppCompatActivity {
                             videoPath,
                             true,
                             tmp.getAbsolutePath(),
-                            false
+                            false,
+                            null
                     );
                 } catch (Exception e) {
                     Toast.makeText(this, "Chapter error: " + e.getMessage(), Toast.LENGTH_LONG).show();
@@ -528,14 +569,30 @@ public class RemuxActivity extends AppCompatActivity {
         openConfirmForRemux();
     }
 
+    private void startSingleTrackExtractConfirm(ToolModels.TrackInfo track) {
+        if (track == null) return;
+        startExtractConfirmForTracks(Collections.singletonList(track));
+    }
+
     private void startBatchExtractConfirm() {
+        List<ToolModels.TrackInfo> checked = new ArrayList<>();
+        for (ToolModels.TrackInfo t : tracks) {
+            if (t != null && t.keep) {
+                checked.add(t);
+            }
+        }
+        if (checked.isEmpty()) {
+            Toast.makeText(this, "Check at least 1 track to extract", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        startExtractConfirmForTracks(checked);
+    }
+
+    private void startExtractConfirmForTracks(List<ToolModels.TrackInfo> selectedTracks) {
+        if (videoFile == null || selectedTracks == null || selectedTracks.isEmpty()) return;
         String ext = StorageHelper.getExtension(videoFile.getName());
         if (!".mkv".equals(ext)) {
             Toast.makeText(this, "MKV-only edition: FFmpeg required for MP4/WebM extract", Toast.LENGTH_LONG).show();
-            return;
-        }
-        if (extractSelectedIds.isEmpty()) {
-            Toast.makeText(this, "Select at least 1 track to extract", Toast.LENGTH_SHORT).show();
             return;
         }
         String base = videoFile.getName();
@@ -547,11 +604,9 @@ public class RemuxActivity extends AppCompatActivity {
                 ? chosenOutputDir : StorageHelper.DOWNLOAD_ROOT;
         StorageHelper.ensureDir(outDir);
 
-        for (ToolModels.TrackInfo t : tracks) {
-            if (extractSelectedIds.contains(t.id)) {
-                String outName = base + ".track" + t.id + TrackParser.getExtractExt(t);
-                trackOutputs.put(t.id, outDir + "/" + outName);
-            }
+        for (ToolModels.TrackInfo t : selectedTracks) {
+            String outName = base + ".track" + t.id + CommandBuilder.suggestExtractExtension(t);
+            trackOutputs.put(t.id, outDir + "/" + outName);
         }
         if (trackOutputs.isEmpty()) {
             Toast.makeText(this, "Select at least 1 track to extract", Toast.LENGTH_SHORT).show();
@@ -565,16 +620,140 @@ public class RemuxActivity extends AppCompatActivity {
         String displayOut = outDir + "/" + (trackOutputs.size() == 1
                 ? new File(trackOutputs.values().iterator().next()).getName()
                 : (trackOutputs.size() + " extracted files"));
-        showConfirmRunDialog(title, cmd, displayOut, false, null, true);
+        showConfirmRunDialog(title, cmd, displayOut, false, null, true, selectedTracks);
+    }
+
+    private String buildValidatedSplitPartsSpec() {
+        if (switchEnableTrim == null || !switchEnableTrim.isChecked()) {
+            return "";
+        }
+        String rawStart = editTrimStart != null && editTrimStart.getText() != null
+                ? editTrimStart.getText().toString().trim() : "";
+        String rawEnd = editTrimEnd != null && editTrimEnd.getText() != null
+                ? editTrimEnd.getText().toString().trim() : "";
+        String rawExtra = editTrimExtraRanges != null && editTrimExtraRanges.getText() != null
+                ? editTrimExtraRanges.getText().toString().trim() : "";
+
+        if (rawStart.isEmpty() && rawEnd.isEmpty() && rawExtra.isEmpty()) {
+            Toast.makeText(this, "Enter a trim start or end time (HH:MM:SS or MM:SS)", Toast.LENGTH_LONG).show();
+            return null;
+        }
+
+        List<String> parts = new ArrayList<>();
+        if (!rawStart.isEmpty() || !rawEnd.isEmpty()) {
+            String normStart = rawStart.isEmpty() ? "00:00:00" : normalizeTrimTimestamp(rawStart);
+            if (normStart == null) {
+                Toast.makeText(this, "Invalid start time: " + rawStart + " (use HH:MM:SS or MM:SS)", Toast.LENGTH_LONG).show();
+                return null;
+            }
+            String normEnd = "";
+            if (!rawEnd.isEmpty()) {
+                normEnd = normalizeTrimTimestamp(rawEnd);
+                if (normEnd == null) {
+                    Toast.makeText(this, "Invalid end time: " + rawEnd + " (use HH:MM:SS or MM:SS)", Toast.LENGTH_LONG).show();
+                    return null;
+                }
+            }
+            parts.add(normStart + "-" + normEnd);
+        }
+
+        if (!rawExtra.isEmpty()) {
+            String[] extraTokens = rawExtra.split(",");
+            for (String token : extraTokens) {
+                String trimmed = token.trim();
+                if (trimmed.isEmpty()) continue;
+                boolean append = trimmed.startsWith("+");
+                String body = append ? trimmed.substring(1).trim() : trimmed;
+                int dash = body.indexOf('-');
+                if (dash < 0) {
+                    Toast.makeText(this, "Invalid extra range: " + trimmed + " (expected +Start-End)", Toast.LENGTH_LONG).show();
+                    return null;
+                }
+                String sRaw = body.substring(0, dash).trim();
+                String eRaw = body.substring(dash + 1).trim();
+                String sNorm = sRaw.isEmpty() ? "" : normalizeTrimTimestamp(sRaw);
+                if (!sRaw.isEmpty() && sNorm == null) {
+                    Toast.makeText(this, "Invalid range start: " + sRaw, Toast.LENGTH_LONG).show();
+                    return null;
+                }
+                String eNorm = eRaw.isEmpty() ? "" : normalizeTrimTimestamp(eRaw);
+                if (!eRaw.isEmpty() && eNorm == null) {
+                    Toast.makeText(this, "Invalid range end: " + eRaw, Toast.LENGTH_LONG).show();
+                    return null;
+                }
+                if (sNorm.isEmpty() && eNorm.isEmpty()) {
+                    Toast.makeText(this, "Empty range in extra ranges", Toast.LENGTH_LONG).show();
+                    return null;
+                }
+                parts.add((append ? "+" : "") + sNorm + "-" + eNorm);
+            }
+        }
+
+        return TextUtils.join(",", parts);
+    }
+
+    private static String normalizeTrimTimestamp(String raw) {
+        if (raw == null) return null;
+        String s = raw.trim();
+        if (s.isEmpty()) return null;
+        String msPart = "";
+        int dot = s.indexOf('.');
+        if (dot >= 0) {
+            msPart = s.substring(dot);
+            if (!msPart.matches("\\.\\d{1,3}")) return null;
+            s = s.substring(0, dot);
+        }
+        String[] segs = s.split(":");
+        try {
+            if (segs.length == 2) {
+                int m = Integer.parseInt(segs[0]);
+                int sec = Integer.parseInt(segs[1]);
+                if (m < 0 || sec < 0 || sec >= 60) return null;
+                return String.format(Locale.US, "00:%02d:%02d%s", m, sec, msPart);
+            } else if (segs.length == 3) {
+                int h = Integer.parseInt(segs[0]);
+                int m = Integer.parseInt(segs[1]);
+                int sec = Integer.parseInt(segs[2]);
+                if (h < 0 || m < 0 || m >= 60 || sec < 0 || sec >= 60) return null;
+                return String.format(Locale.US, "%02d:%02d:%02d%s", h, m, sec, msPart);
+            }
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+        return null;
+    }
+
+    private String resolveDefaultOutputExtension() {
+        boolean hasVideo = false;
+        boolean hasAudio = false;
+        boolean hasSub = false;
+        for (ToolModels.TrackInfo t : tracks) {
+            if (t == null || !t.keep) continue;
+            if ("video".equalsIgnoreCase(t.type)) hasVideo = true;
+            else if ("audio".equalsIgnoreCase(t.type)) hasAudio = true;
+            else if ("subtitles".equalsIgnoreCase(t.type)) hasSub = true;
+        }
+        for (ToolModels.ExternalInput e : externals) {
+            if (e == null) continue;
+            if ("audio".equalsIgnoreCase(e.type)) hasAudio = true;
+            else if ("subtitles".equalsIgnoreCase(e.type)) hasSub = true;
+        }
+        if (!hasVideo && hasAudio && !hasSub) return ".mka";
+        if (!hasVideo && !hasAudio && hasSub) return ".mks";
+        return ".mkv";
     }
 
     private void openConfirmForRemux() {
+        String splitPartsSpec = buildValidatedSplitPartsSpec();
+        if (splitPartsSpec == null) {
+            return;
+        }
         if (chosenOutputDir == null || chosenOutputDir.trim().isEmpty()) {
             File parent = videoFile.getParentFile();
             chosenOutputDir = parent != null ? parent.getAbsolutePath() : StorageHelper.DOWNLOAD_ROOT;
         }
-        if (chosenOutputName == null || chosenOutputName.trim().isEmpty()) {
-            chosenOutputName = buildSuggestedRemuxName();
+        if (!customOutputName || chosenOutputName == null || chosenOutputName.trim().isEmpty()) {
+            chosenOutputName = buildSuggestedRemuxName(!splitPartsSpec.isEmpty());
         }
         String outPath = chosenOutputDir + "/" + chosenOutputName;
         File tmpChap = null;
@@ -584,22 +763,33 @@ public class RemuxActivity extends AppCompatActivity {
             }
             boolean flushOnClose = PrefsAndGuide.isFlushOnClose(this);
             ArrayList<String> cmd = new ArrayList<>(CommandBuilder.buildRemuxCommand(
-                    this, videoPath, outPath, tracks, externals, tmpChap, flushOnClose
+                    this,
+                    videoPath,
+                    outPath,
+                    tracks,
+                    externals,
+                    tmpChap,
+                    flushOnClose,
+                    splitPartsSpec.isEmpty() ? null : splitPartsSpec
             ));
+            String jobTitle = splitPartsSpec.isEmpty()
+                    ? ("Remux " + videoFile.getName())
+                    : ("Trim " + videoFile.getName());
             showConfirmRunDialog(
-                    "Remux " + videoFile.getName(),
+                    jobTitle,
                     cmd,
                     outPath,
                     false,
                     tmpChap != null ? tmpChap.getAbsolutePath() : null,
-                    false
+                    false,
+                    null
             );
         } catch (Exception e) {
             Toast.makeText(this, "Build failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
         }
     }
 
-    private String buildSuggestedRemuxName() {
+    private String buildSuggestedRemuxName(boolean hasTrim) {
         List<String> tags = new ArrayList<>();
         boolean anyAudioRemoved = false;
         boolean anySubRemoved = false;
@@ -609,6 +799,7 @@ public class RemuxActivity extends AppCompatActivity {
             if ("subtitles".equalsIgnoreCase(t.type) && !t.keep) anySubRemoved = true;
             if (t.delayMs != 0) anySynced = true;
         }
+        if (hasTrim) tags.add("Trimmed");
         if (anyAudioRemoved) tags.add("EditedAudio");
         if (anySubRemoved) tags.add("EditedSubs");
         if (anySynced) tags.add("Synced");
@@ -616,7 +807,7 @@ public class RemuxActivity extends AppCompatActivity {
             tags.add(StorageHelper.langLabel(e.lang) + ("audio".equals(e.type) ? "AudioAdded" : "SubAdded"));
         }
         if (!chapters.isEmpty()) tags.add("ChaptersAdded");
-        return CommandBuilder.suggestOutputName(videoFile.getName(), tags);
+        return CommandBuilder.suggestOutputName(videoFile.getName(), tags, resolveDefaultOutputExtension());
     }
 
     private void showOutputDialog(Runnable onUpdated) {
@@ -633,8 +824,10 @@ public class RemuxActivity extends AppCompatActivity {
                 (chosenOutputDir != null && !chosenOutputDir.isEmpty()) ? chosenOutputDir : sourceDir
         };
 
+        final String defaultExt = resolveDefaultOutputExtension();
         if (chosenOutputName == null || chosenOutputName.trim().isEmpty()) {
-            chosenOutputName = buildSuggestedRemuxName();
+            boolean hasTrim = switchEnableTrim != null && switchEnableTrim.isChecked();
+            chosenOutputName = buildSuggestedRemuxName(hasTrim);
         }
         editName.setText(chosenOutputName);
 
@@ -643,8 +836,8 @@ public class RemuxActivity extends AppCompatActivity {
             long avail = StorageHelper.getAvailableBytes(workingDir[0]);
             txtSpace.setText("Free space: " + (avail >= 0 ? StorageHelper.formatSize(avail) : "Unknown"));
             String candidate = editName.getText().toString().trim();
-            if (!candidate.isEmpty() && !candidate.toLowerCase(Locale.US).endsWith(".mkv")) {
-                candidate += ".mkv";
+            if (!candidate.isEmpty() && !hasMatroskaExtension(candidate)) {
+                candidate += defaultExt;
             }
             boolean exists = !candidate.isEmpty() && new File(workingDir[0] + "/" + candidate).exists();
             txtOverwrite.setVisibility(exists ? View.VISIBLE : View.GONE);
@@ -694,7 +887,7 @@ public class RemuxActivity extends AppCompatActivity {
                 Toast.makeText(this, "Enter output folder and name", Toast.LENGTH_SHORT).show();
                 return;
             }
-            if (!name.toLowerCase(Locale.US).endsWith(".mkv")) name += ".mkv";
+            if (!hasMatroskaExtension(name)) name += defaultExt;
             StorageHelper.ensureDir(dir);
             if (!StorageHelper.hasEnoughSpace(dir, videoFile.length())) {
                 Toast.makeText(this, "Insufficient free storage (+2% safety margin)", Toast.LENGTH_LONG).show();
@@ -702,10 +895,16 @@ public class RemuxActivity extends AppCompatActivity {
             }
             chosenOutputDir = dir;
             chosenOutputName = name;
+            customOutputName = true;
             dialog.dismiss();
             if (onUpdated != null) onUpdated.run();
         }));
         dialog.show();
+    }
+
+    private static boolean hasMatroskaExtension(String name) {
+        String lower = name.toLowerCase(Locale.US);
+        return lower.endsWith(".mkv") || lower.endsWith(".mka") || lower.endsWith(".mks");
     }
 
     private interface OnFolderPicked { void onPicked(String dirPath); }
@@ -796,7 +995,8 @@ public class RemuxActivity extends AppCompatActivity {
             String outPath,
             boolean isInPlace,
             String tempChapPath,
-            boolean isBatchExtract
+            boolean isBatchExtract,
+            List<ToolModels.TrackInfo> extractTracks
     ) {
         View view = LayoutInflater.from(this).inflate(R.layout.dialog_confirm_run, null);
         TextView txtInput = view.findViewById(R.id.txtConfirmInput);
@@ -861,7 +1061,11 @@ public class RemuxActivity extends AppCompatActivity {
             if (isBatchExtract) {
                 showInlineFolderBrowser(outFolderPath, picked -> {
                     chosenOutputDir = picked;
-                    startBatchExtractConfirm();
+                    if (extractTracks != null && !extractTracks.isEmpty()) {
+                        startExtractConfirmForTracks(extractTracks);
+                    } else {
+                        startBatchExtractConfirm();
+                    }
                 });
             } else {
                 showOutputDialog(this::openConfirmForRemux);
@@ -874,7 +1078,13 @@ public class RemuxActivity extends AppCompatActivity {
             ArrayList<String> finalCmd = cmd;
             String currentText = editAdv.getText().toString().trim();
             if (!currentText.equals(defaultPreview.trim())) {
-                List<String> parsed = CommandBuilder.tokenizeCommand(currentText);
+                List<String> parsed;
+                try {
+                    parsed = CommandBuilder.tokenizeCommand(currentText);
+                } catch (IllegalArgumentException ex) {
+                    Toast.makeText(this, ex.getMessage(), Toast.LENGTH_LONG).show();
+                    return;
+                }
                 if (parsed == null || parsed.isEmpty() || !isAllowedToolBinary(parsed.get(0))) {
                     Toast.makeText(this,
                             "Invalid command: first argument must be a bundled MKVToolNix binary.",
@@ -972,29 +1182,27 @@ public class RemuxActivity extends AppCompatActivity {
     }
 
     private static class TrackAdapter extends RecyclerView.Adapter<TrackAdapter.VH> {
-        interface DefaultListener { void onDefault(ToolModels.TrackInfo track); }
-        interface EditListener { void onEdit(ToolModels.TrackInfo track); }
+        interface DefaultListener { void onDefaultChanged(ToolModels.TrackInfo track, boolean isDefault); }
+        interface ExtractListener { void onExtract(ToolModels.TrackInfo track); }
 
         private final List<ToolModels.TrackInfo> list;
-        private final Set<Integer> extractSelectedIds;
+        private final Set<Integer> expandedIds;
+        private final List<String> langOptions;
         private final DefaultListener defaultListener;
-        private final EditListener editListener;
-        private StudioMode mode = StudioMode.TRACKS;
+        private final ExtractListener extractListener;
 
         TrackAdapter(
                 List<ToolModels.TrackInfo> list,
-                Set<Integer> extractSelectedIds,
+                Set<Integer> expandedIds,
+                List<String> langOptions,
                 DefaultListener defaultListener,
-                EditListener editListener
+                ExtractListener extractListener
         ) {
             this.list = list;
-            this.extractSelectedIds = extractSelectedIds;
+            this.expandedIds = expandedIds;
+            this.langOptions = langOptions;
             this.defaultListener = defaultListener;
-            this.editListener = editListener;
-        }
-
-        void setMode(StudioMode mode) {
-            this.mode = mode;
+            this.extractListener = extractListener;
         }
 
         @NonNull
@@ -1010,6 +1218,115 @@ public class RemuxActivity extends AppCompatActivity {
             Context ctx = h.itemView.getContext();
             boolean isAudioOrSub = "audio".equalsIgnoreCase(t.type) || "subtitles".equalsIgnoreCase(t.type);
 
+            h.binding = true;
+
+            if (h.titleWatcher != null) h.editTitle.removeTextChangedListener(h.titleWatcher);
+            if (h.langWatcher != null) h.autoLang.removeTextChangedListener(h.langWatcher);
+            if (h.delayWatcher != null) h.editDelay.removeTextChangedListener(h.delayWatcher);
+
+            updateTrackHeaderLabel(h.title, t);
+            bindPills(ctx, h.layoutPills, t);
+
+            h.checkSelect.setOnCheckedChangeListener(null);
+            h.checkSelect.setChecked(t.keep);
+            h.checkSelect.setOnCheckedChangeListener((btn, checked) -> t.keep = checked);
+
+            boolean expanded = expandedIds.contains(t.id);
+            h.layoutSettings.setVisibility(expanded ? View.VISIBLE : View.GONE);
+            h.btnSettings.setText(expanded ? "Hide" : "Settings");
+
+            View.OnClickListener toggleExpand = v -> {
+                if (expandedIds.contains(t.id)) {
+                    expandedIds.remove(t.id);
+                } else {
+                    expandedIds.add(t.id);
+                }
+                int pos = h.getAdapterPosition();
+                if (pos != RecyclerView.NO_POSITION) {
+                    notifyItemChanged(pos);
+                } else {
+                    notifyDataSetChanged();
+                }
+            };
+            h.btnSettings.setOnClickListener(toggleExpand);
+            h.layoutHeader.setOnClickListener(toggleExpand);
+            h.btnExtract.setOnClickListener(v -> extractListener.onExtract(t));
+
+            if (expanded) {
+                h.editTitle.setText(t.title != null ? t.title : "");
+                h.titleWatcher = new TextWatcher() {
+                    @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                    @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                    @Override public void afterTextChanged(Editable s) {
+                        if (h.binding) return;
+                        t.title = s != null ? s.toString().trim() : "";
+                        updateTrackHeaderLabel(h.title, t);
+                    }
+                };
+                h.editTitle.addTextChangedListener(h.titleWatcher);
+
+                ArrayAdapter<String> langAdapter = new ArrayAdapter<>(
+                        ctx, android.R.layout.simple_dropdown_item_1line, langOptions);
+                h.autoLang.setAdapter(langAdapter);
+                h.autoLang.setText(t.lang != null && !t.lang.isEmpty() ? t.lang : "und", false);
+                h.langWatcher = new TextWatcher() {
+                    @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                    @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                    @Override public void afterTextChanged(Editable s) {
+                        if (h.binding) return;
+                        String val = s != null ? s.toString().trim().toLowerCase(Locale.US) : "";
+                        t.lang = val.isEmpty() ? "und" : val;
+                        updateTrackHeaderLabel(h.title, t);
+                    }
+                };
+                h.autoLang.addTextChangedListener(h.langWatcher);
+
+                h.switchDefault.setOnCheckedChangeListener(null);
+                h.switchDefault.setEnabled(isAudioOrSub);
+                h.switchDefault.setChecked(t.setDefault || t.isDefault);
+                h.switchDefault.setOnCheckedChangeListener((btn, checked) -> {
+                    if (h.binding || !isAudioOrSub) return;
+                    defaultListener.onDefaultChanged(t, checked);
+                });
+
+                h.delayRow.setVisibility(isAudioOrSub ? View.VISIBLE : View.GONE);
+                if (isAudioOrSub) {
+                    h.editDelay.setText(String.valueOf(t.delayMs));
+                    h.delayWatcher = new TextWatcher() {
+                        @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                        @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                        @Override public void afterTextChanged(Editable s) {
+                            if (h.binding) return;
+                            t.delayMs = parseDelay(s != null ? s.toString() : "0");
+                            bindPills(ctx, h.layoutPills, t);
+                        }
+                    };
+                    h.editDelay.addTextChangedListener(h.delayWatcher);
+
+                    h.btnM500.setOnClickListener(v -> nudgeDelay(ctx, h, t, -500));
+                    h.btnM100.setOnClickListener(v -> nudgeDelay(ctx, h, t, -100));
+                    h.btnZero.setOnClickListener(v -> setDelay(ctx, h, t, 0));
+                    h.btnP100.setOnClickListener(v -> nudgeDelay(ctx, h, t, 100));
+                    h.btnP500.setOnClickListener(v -> nudgeDelay(ctx, h, t, 500));
+                }
+            }
+
+            h.binding = false;
+        }
+
+        private void nudgeDelay(Context ctx, VH h, ToolModels.TrackInfo t, int delta) {
+            setDelay(ctx, h, t, t.delayMs + delta);
+        }
+
+        private void setDelay(Context ctx, VH h, ToolModels.TrackInfo t, int newDelay) {
+            t.delayMs = newDelay;
+            h.binding = true;
+            h.editDelay.setText(String.valueOf(t.delayMs));
+            h.binding = false;
+            bindPills(ctx, h.layoutPills, t);
+        }
+
+        private static void updateTrackHeaderLabel(TextView tv, ToolModels.TrackInfo t) {
             StringBuilder label = new StringBuilder(formatTrackTypeLabel(t.type));
             if (t.lang != null && !t.lang.isEmpty() && !"und".equalsIgnoreCase(t.lang)) {
                 label.append(" • ").append(StorageHelper.langLabel(t.lang));
@@ -1017,66 +1334,20 @@ public class RemuxActivity extends AppCompatActivity {
             if (t.title != null && !t.title.trim().isEmpty()) {
                 label.append(" — ").append(t.title.trim());
             }
-            h.title.setText(label.toString());
+            tv.setText(label.toString());
+        }
 
-            h.layoutPills.removeAllViews();
-            if (t.codec != null && !t.codec.isEmpty()) addPill(ctx, h.layoutPills, t.codec.toUpperCase(Locale.US));
-            if (t.width > 0 && t.height > 0) addPill(ctx, h.layoutPills, t.height + "p");
+        private void bindPills(Context ctx, LinearLayout container, ToolModels.TrackInfo t) {
+            container.removeAllViews();
+            if (t.codec != null && !t.codec.isEmpty()) addPill(ctx, container, t.codec.toUpperCase(Locale.US));
+            if (t.width > 0 && t.height > 0) addPill(ctx, container, t.height + "p");
             if (t.channels > 0) {
-                addPill(ctx, h.layoutPills, t.channels == 6 ? "5.1" : (t.channels == 8 ? "7.1" : (t.channels + "ch")));
+                addPill(ctx, container, t.channels == 6 ? "5.1" : (t.channels == 8 ? "7.1" : (t.channels + "ch")));
             }
-            if (t.isDefault || t.setDefault) addPill(ctx, h.layoutPills, "DEFAULT");
-            if (t.isForced) addPill(ctx, h.layoutPills, "FORCED");
+            if (t.isDefault || t.setDefault) addPill(ctx, container, "DEFAULT");
+            if (t.isForced) addPill(ctx, container, "FORCED");
             if (t.delayMs != 0) {
-                addPill(ctx, h.layoutPills, (t.delayMs > 0 ? "+" : "") + t.delayMs + "ms");
-            }
-
-            h.checkSelect.setOnCheckedChangeListener(null);
-            if (mode == StudioMode.EXTRACT) {
-                h.checkSelect.setEnabled(isAudioOrSub);
-                h.checkSelect.setChecked(isAudioOrSub && extractSelectedIds.contains(t.id));
-                h.checkSelect.setOnCheckedChangeListener((btn, checked) -> {
-                    if (!isAudioOrSub) return;
-                    if (checked) extractSelectedIds.add(t.id);
-                    else extractSelectedIds.remove(t.id);
-                });
-            } else {
-                h.checkSelect.setEnabled(true);
-                h.checkSelect.setChecked(t.keep);
-                h.checkSelect.setOnCheckedChangeListener((btn, checked) -> t.keep = checked);
-            }
-
-            boolean showDefault = isAudioOrSub && mode == StudioMode.TRACKS;
-            h.btnDefault.setVisibility(showDefault ? View.VISIBLE : View.GONE);
-            if (showDefault) {
-                boolean activeDef = t.setDefault || t.isDefault;
-                h.btnDefault.setText(activeDef ? "★" : "☆");
-                h.btnDefault.setOnClickListener(v -> defaultListener.onDefault(t));
-            }
-
-            h.btnEdit.setVisibility(mode == StudioMode.EXTRACT ? View.GONE : View.VISIBLE);
-            h.btnEdit.setOnClickListener(v -> editListener.onEdit(t));
-
-            boolean showDelayRow = isAudioOrSub && mode == StudioMode.SYNC;
-            h.delayRow.setVisibility(showDelayRow ? View.VISIBLE : View.GONE);
-
-            if (h.watcher != null) h.editDelay.removeTextChangedListener(h.watcher);
-            if (showDelayRow) {
-                h.editDelay.setText(String.valueOf(t.delayMs));
-                h.watcher = new TextWatcher() {
-                    @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-                    @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
-                    @Override public void afterTextChanged(Editable s) {
-                        t.delayMs = parseDelay(s.toString());
-                    }
-                };
-                h.editDelay.addTextChangedListener(h.watcher);
-
-                h.btnM500.setOnClickListener(v -> { t.delayMs -= 500; h.editDelay.setText(String.valueOf(t.delayMs)); });
-                h.btnM100.setOnClickListener(v -> { t.delayMs -= 100; h.editDelay.setText(String.valueOf(t.delayMs)); });
-                h.btnZero.setOnClickListener(v -> { t.delayMs = 0; h.editDelay.setText("0"); });
-                h.btnP100.setOnClickListener(v -> { t.delayMs += 100; h.editDelay.setText(String.valueOf(t.delayMs)); });
-                h.btnP500.setOnClickListener(v -> { t.delayMs += 500; h.editDelay.setText(String.valueOf(t.delayMs)); });
+                addPill(ctx, container, (t.delayMs > 0 ? "+" : "") + t.delayMs + "ms");
             }
         }
 
@@ -1104,11 +1375,16 @@ public class RemuxActivity extends AppCompatActivity {
         }
 
         static class VH extends RecyclerView.ViewHolder {
+            final LinearLayout layoutHeader;
             final CheckBox checkSelect;
             final TextView title;
             final LinearLayout layoutPills;
-            final MaterialButton btnDefault;
-            final MaterialButton btnEdit;
+            final MaterialButton btnSettings;
+            final MaterialButton btnExtract;
+            final LinearLayout layoutSettings;
+            final TextInputEditText editTitle;
+            final MaterialAutoCompleteTextView autoLang;
+            final MaterialSwitch switchDefault;
             final LinearLayout delayRow;
             final MaterialButton btnM500;
             final MaterialButton btnM100;
@@ -1116,15 +1392,23 @@ public class RemuxActivity extends AppCompatActivity {
             final MaterialButton btnP100;
             final MaterialButton btnP500;
             final EditText editDelay;
-            TextWatcher watcher;
+            TextWatcher titleWatcher;
+            TextWatcher langWatcher;
+            TextWatcher delayWatcher;
+            boolean binding = false;
 
             VH(@NonNull View v) {
                 super(v);
+                layoutHeader = v.findViewById(R.id.layoutTrackHeader);
                 checkSelect = v.findViewById(R.id.checkTrackSelect);
                 title = v.findViewById(R.id.txtTrackTitle);
                 layoutPills = v.findViewById(R.id.layoutTrackPills);
-                btnDefault = v.findViewById(R.id.btnTrackDefault);
-                btnEdit = v.findViewById(R.id.btnTrackEdit);
+                btnSettings = v.findViewById(R.id.btnTrackSettings);
+                btnExtract = v.findViewById(R.id.btnTrackExtract);
+                layoutSettings = v.findViewById(R.id.layoutTrackSettings);
+                editTitle = v.findViewById(R.id.editTrackTitle);
+                autoLang = v.findViewById(R.id.autoTrackLang);
+                switchDefault = v.findViewById(R.id.switchTrackDefault);
                 delayRow = v.findViewById(R.id.layoutDelayRow);
                 btnM500 = v.findViewById(R.id.btnDelayM500);
                 btnM100 = v.findViewById(R.id.btnDelayM100);
