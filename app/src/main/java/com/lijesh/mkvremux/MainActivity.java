@@ -96,6 +96,7 @@ public class MainActivity extends AppCompatActivity {
     private final List<ToolModels.FileItem> allFiles = new ArrayList<>();
     private final List<ToolModels.FileItem> shownFiles = new ArrayList<>();
     private final List<String> customDirs = new ArrayList<>();
+    private final AtomicInteger refreshGeneration = new AtomicInteger(0);
 
     private String activeFolderPath = null; // null = All Videos
     private int sortMode = 0; // 0=Newest, 1=Name, 2=Size
@@ -182,7 +183,7 @@ public class MainActivity extends AppCompatActivity {
         if (editSearch != null) {
             editSearch.addTextChangedListener(new TextWatcher() {
                 @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-                @Override public void onTextChanged(CharSequence s, int start, int before, int count) { applyFilters(); }
+                @Override public void onTextChanged(CharSequence s, int before, int count, int after) { applyFilters(); }
                 @Override public void afterTextChanged(Editable s) {}
             });
         }
@@ -402,6 +403,10 @@ public class MainActivity extends AppCompatActivity {
         MaterialButton btnSystemPicker = view.findViewById(R.id.btnSystemPicker);
         MaterialButton btnUseThisFolder = view.findViewById(R.id.btnUseThisFolder);
 
+        if (txtFolderEmpty != null) {
+            txtFolderEmpty.setText("No folders or videos here.");
+        }
+
         if (scrollBreadcrumb != null && breadcrumbContainer != null) {
             if (txtBreadcrumb != null) txtBreadcrumb.setVisibility(View.GONE);
             scrollBreadcrumb.setVisibility(View.VISIBLE);
@@ -414,13 +419,27 @@ public class MainActivity extends AppCompatActivity {
             initial = StorageHelper.STORAGE_ROOT;
         }
         final String[] currentDir = new String[]{StorageHelper.normalizePath(initial)};
-        final List<StorageHelper.FolderInfo> folderItems = new ArrayList<>();
-        final Map<String, List<StorageHelper.FolderInfo>> folderCache = new HashMap<>();
+        final List<BrowserEntry> browserItems = new ArrayList<>();
+        final Map<String, List<BrowserEntry>> browserCache = new HashMap<>();
         final AtomicInteger loadGeneration = new AtomicInteger(0);
         final ExecutorService dialogExecutor = Executors.newSingleThreadExecutor();
+        final AlertDialog[] dialogHolder = new AlertDialog[1];
 
-        recyclerFolders.setLayoutManager(new LinearLayoutManager(this));
+        if (recyclerFolders != null) {
+            recyclerFolders.setLayoutManager(new LinearLayoutManager(this));
+        }
         FolderBrowserAdapter[] adapterHolder = new FolderBrowserAdapter[1];
+
+        Runnable updateEmptyVisibility = () -> {
+            boolean empty = browserItems.isEmpty();
+            if (txtFolderEmpty != null) {
+                txtFolderEmpty.setText("No folders or videos here.");
+                txtFolderEmpty.setVisibility(empty ? View.VISIBLE : View.GONE);
+            }
+            if (recyclerFolders != null) {
+                recyclerFolders.setVisibility(empty ? View.GONE : View.VISIBLE);
+            }
+        };
 
         Runnable[] loadDirHolder = new Runnable[1];
         loadDirHolder[0] = () -> {
@@ -442,89 +461,123 @@ public class MainActivity extends AppCompatActivity {
             boolean canGoUp = parent != null
                     && !parent.equals(targetDir)
                     && !StorageHelper.STORAGE_ROOT.equals(targetDir);
-            btnUp.setEnabled(canGoUp);
+            if (btnUp != null) {
+                btnUp.setEnabled(canGoUp);
+            }
 
-            List<StorageHelper.FolderInfo> cached = folderCache.get(targetDir);
+            List<BrowserEntry> cached = browserCache.get(targetDir);
             if (cached != null) {
-                folderItems.clear();
-                folderItems.addAll(cached);
+                browserItems.clear();
+                browserItems.addAll(cached);
                 if (adapterHolder[0] != null) adapterHolder[0].notifyDataSetChanged();
-                txtFolderEmpty.setVisibility(folderItems.isEmpty() ? View.VISIBLE : View.GONE);
-                recyclerFolders.setVisibility(folderItems.isEmpty() ? View.GONE : View.VISIBLE);
+                updateEmptyVisibility.run();
                 return;
             }
 
-            List<StorageHelper.FolderInfo> fastList = StorageHelper.listChildDirsFast(targetDir);
-            folderItems.clear();
-            folderItems.addAll(fastList);
+            List<StorageHelper.FolderInfo> fastFolders = StorageHelper.listChildDirsFast(targetDir);
+            List<File> directVideos = StorageHelper.listDirectVideos(targetDir);
+            List<BrowserEntry> fastEntries = new ArrayList<>(fastFolders.size() + directVideos.size());
+            for (StorageHelper.FolderInfo info : fastFolders) {
+                fastEntries.add(BrowserEntry.ofFolder(info));
+            }
+            for (File vf : directVideos) {
+                fastEntries.add(BrowserEntry.ofVideo(vf));
+            }
+
+            browserItems.clear();
+            browserItems.addAll(fastEntries);
             if (adapterHolder[0] != null) adapterHolder[0].notifyDataSetChanged();
-            txtFolderEmpty.setVisibility(folderItems.isEmpty() ? View.VISIBLE : View.GONE);
-            recyclerFolders.setVisibility(folderItems.isEmpty() ? View.GONE : View.VISIBLE);
+            updateEmptyVisibility.run();
 
-            if (fastList.isEmpty() || dialogExecutor.isShutdown()) {
-                folderCache.put(targetDir, new ArrayList<>(fastList));
+            if (fastFolders.isEmpty() || dialogExecutor.isShutdown()) {
+                browserCache.put(targetDir, new ArrayList<>(fastEntries));
                 return;
             }
 
-            final List<StorageHelper.FolderInfo> fastSnapshot = new ArrayList<>(fastList);
+            final List<StorageHelper.FolderInfo> folderSnapshot = new ArrayList<>(fastFolders);
+            final List<File> videoSnapshot = new ArrayList<>(directVideos);
             dialogExecutor.execute(() -> {
-                List<StorageHelper.FolderInfo> counted = new ArrayList<>(fastSnapshot.size());
-                for (StorageHelper.FolderInfo info : fastSnapshot) {
+                List<BrowserEntry> counted = new ArrayList<>(folderSnapshot.size() + videoSnapshot.size());
+                for (StorageHelper.FolderInfo info : folderSnapshot) {
                     if (loadGeneration.get() != gen || dialogExecutor.isShutdown()) return;
                     int count = StorageHelper.countDirectVideos(info.path);
-                    counted.add(new StorageHelper.FolderInfo(info.name, info.path, count));
+                    counted.add(BrowserEntry.ofFolder(new StorageHelper.FolderInfo(info.name, info.path, count)));
+                }
+                for (File vf : videoSnapshot) {
+                    counted.add(BrowserEntry.ofVideo(vf));
                 }
                 if (loadGeneration.get() != gen) return;
-                final List<StorageHelper.FolderInfo> finalCounted = counted;
+                final List<BrowserEntry> finalCounted = counted;
                 runOnUiThread(() -> {
                     if (isFinishing() || isDestroyed()) return;
-                    folderCache.put(targetDir, finalCounted);
+                    browserCache.put(targetDir, finalCounted);
                     if (loadGeneration.get() != gen) return;
-                    folderItems.clear();
-                    folderItems.addAll(finalCounted);
+                    browserItems.clear();
+                    browserItems.addAll(finalCounted);
                     if (adapterHolder[0] != null) adapterHolder[0].notifyDataSetChanged();
-                    txtFolderEmpty.setVisibility(folderItems.isEmpty() ? View.VISIBLE : View.GONE);
-                    recyclerFolders.setVisibility(folderItems.isEmpty() ? View.GONE : View.VISIBLE);
+                    updateEmptyVisibility.run();
                 });
             });
         };
 
-        adapterHolder[0] = new FolderBrowserAdapter(folderItems, folder -> {
-            if (folder != null && folder.path != null && !folder.path.isEmpty()) {
-                currentDir[0] = StorageHelper.normalizePath(folder.path);
-                loadDirHolder[0].run();
-            }
-        });
-        recyclerFolders.setAdapter(adapterHolder[0]);
+        adapterHolder[0] = new FolderBrowserAdapter(
+                browserItems,
+                folder -> {
+                    if (folder != null && folder.path != null && !folder.path.isEmpty()) {
+                        currentDir[0] = StorageHelper.normalizePath(folder.path);
+                        loadDirHolder[0].run();
+                    }
+                },
+                videoFile -> {
+                    if (videoFile != null && videoFile.exists() && videoFile.isFile()) {
+                        if (dialogHolder[0] != null && dialogHolder[0].isShowing()) {
+                            dialogHolder[0].dismiss();
+                        } else {
+                            dismissActiveFolderDialog();
+                        }
+                        openRemuxActivity(videoFile.getAbsolutePath());
+                    }
+                }
+        );
+        if (recyclerFolders != null) {
+            recyclerFolders.setAdapter(adapterHolder[0]);
+        }
 
-        btnUp.setOnClickListener(v -> {
-            String parent = StorageHelper.getParentFolder(currentDir[0]);
-            if (parent != null && !parent.equals(currentDir[0])) {
-                currentDir[0] = parent;
-                loadDirHolder[0].run();
-            }
-        });
+        if (btnUp != null) {
+            btnUp.setOnClickListener(v -> {
+                String parent = StorageHelper.getParentFolder(currentDir[0]);
+                if (parent != null && !parent.equals(currentDir[0])) {
+                    currentDir[0] = parent;
+                    loadDirHolder[0].run();
+                }
+            });
+        }
 
-        btnSystemPicker.setOnClickListener(v -> {
-            try {
-                openDocumentLauncher.launch(new String[]{"video/*", "application/octet-stream", "*/*"});
-            } catch (Exception e) {
-                Toast.makeText(this,
-                        "System picker unavailable. Use the in-app folder browser.",
-                        Toast.LENGTH_SHORT).show();
-            }
-        });
+        if (btnSystemPicker != null) {
+            btnSystemPicker.setOnClickListener(v -> {
+                try {
+                    openDocumentLauncher.launch(new String[]{"video/*", "application/octet-stream", "*/*"});
+                } catch (Exception e) {
+                    Toast.makeText(this,
+                            "System picker unavailable. Use the in-app folder browser.",
+                            Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
 
         AlertDialog dialog = new MaterialAlertDialogBuilder(this)
                 .setTitle("Browse Folders")
                 .setView(view)
                 .setNegativeButton(R.string.action_close, null)
                 .create();
+        dialogHolder[0] = dialog;
 
-        btnUseThisFolder.setOnClickListener(v -> {
-            applySelectedFolder(currentDir[0]);
-            dialog.dismiss();
-        });
+        if (btnUseThisFolder != null) {
+            btnUseThisFolder.setOnClickListener(v -> {
+                applySelectedFolder(currentDir[0]);
+                dialog.dismiss();
+            });
+        }
 
         dialog.setOnDismissListener(d -> {
             loadGeneration.incrementAndGet();
@@ -632,12 +685,15 @@ public class MainActivity extends AppCompatActivity {
     private void refreshFiles() {
         if (executor == null || executor.isShutdown()) return;
         final List<String> dirsSnapshot = new ArrayList<>(customDirs);
+        final int gen = refreshGeneration.incrementAndGet();
         executor.execute(() -> {
-            List<ToolModels.FileItem> scanned = StorageHelper.listFiles(StorageHelper.VIDEO_EXTS, dirsSnapshot);
+            List<ToolModels.FileItem> scanned = StorageHelper.listFilesRecursive(
+                    StorageHelper.VIDEO_EXTS, dirsSnapshot, 4);
             if (scanned == null) scanned = Collections.emptyList();
             final List<ToolModels.FileItem> finalScanned = scanned;
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
+                if (refreshGeneration.get() != gen) return;
                 allFiles.clear();
                 allFiles.addAll(finalScanned);
                 applyFilters();
@@ -961,6 +1017,26 @@ public class MainActivity extends AppCompatActivity {
                 TypedValue.COMPLEX_UNIT_DIP, value, ctx.getResources().getDisplayMetrics()));
     }
 
+    private static final class BrowserEntry {
+        final boolean isFolder;
+        final StorageHelper.FolderInfo folder;
+        final File videoFile;
+
+        private BrowserEntry(boolean isFolder, StorageHelper.FolderInfo folder, File videoFile) {
+            this.isFolder = isFolder;
+            this.folder = folder;
+            this.videoFile = videoFile;
+        }
+
+        static BrowserEntry ofFolder(StorageHelper.FolderInfo folder) {
+            return new BrowserEntry(true, folder, null);
+        }
+
+        static BrowserEntry ofVideo(File videoFile) {
+            return new BrowserEntry(false, null, videoFile);
+        }
+    }
+
     private static class FileAdapter extends RecyclerView.Adapter<FileAdapter.VH> {
         interface OnFileClick { void onClick(ToolModels.FileItem item); }
         private final List<ToolModels.FileItem> items;
@@ -1025,13 +1101,16 @@ public class MainActivity extends AppCompatActivity {
     }
 
     private static class FolderBrowserAdapter extends RecyclerView.Adapter<FolderBrowserAdapter.VH> {
-        interface OnFolderClick { void onClick(StorageHelper.FolderInfo folder); }
-        private final List<StorageHelper.FolderInfo> items;
-        private final OnFolderClick listener;
+        interface OnFolderClick { void onFolderClick(StorageHelper.FolderInfo folder); }
+        interface OnVideoClick { void onVideoClick(File videoFile); }
+        private final List<BrowserEntry> items;
+        private final OnFolderClick folderListener;
+        private final OnVideoClick videoListener;
 
-        FolderBrowserAdapter(List<StorageHelper.FolderInfo> items, OnFolderClick listener) {
+        FolderBrowserAdapter(List<BrowserEntry> items, OnFolderClick folderListener, OnVideoClick videoListener) {
             this.items = items;
-            this.listener = listener;
+            this.folderListener = folderListener;
+            this.videoListener = videoListener;
         }
 
         @NonNull
@@ -1089,26 +1168,48 @@ public class MainActivity extends AppCompatActivity {
             row.addView(badge);
 
             card.addView(row);
-            return new VH(card, title, badge);
+            return new VH(card, icon, title, badge, pillBg);
         }
 
         @Override
         public void onBindViewHolder(@NonNull VH h, int position) {
-            StorageHelper.FolderInfo info = items.get(position);
-            String label = (info.name != null && !info.name.isEmpty())
-                    ? info.name
-                    : StorageHelper.shortDisplayName(info.path);
-            h.title.setText(label);
-            if (info.videoCount < 0) {
+            BrowserEntry entry = items.get(position);
+            Context ctx = h.itemView.getContext();
+            if (entry != null && entry.isFolder && entry.folder != null) {
+                StorageHelper.FolderInfo info = entry.folder;
+                h.icon.setImageResource(android.R.drawable.ic_menu_agenda);
+                String label = (info.name != null && !info.name.isEmpty())
+                        ? info.name
+                        : StorageHelper.shortDisplayName(info.path);
+                h.title.setText(label);
+                h.badgeBg.setColor(ContextCompat.getColor(ctx, R.color.badge_mkv));
+                if (info.videoCount < 0) {
+                    h.badge.setVisibility(View.VISIBLE);
+                    h.badge.setText("…");
+                } else if (info.videoCount > 0) {
+                    h.badge.setVisibility(View.VISIBLE);
+                    h.badge.setText(info.videoCount == 1 ? "1 video" : info.videoCount + " videos");
+                } else {
+                    h.badge.setVisibility(View.GONE);
+                }
+                h.itemView.setOnClickListener(v -> {
+                    if (folderListener != null) folderListener.onFolderClick(info);
+                });
+            } else if (entry != null && entry.videoFile != null) {
+                File vf = entry.videoFile;
+                h.icon.setImageResource(android.R.drawable.ic_media_play);
+                String fileName = vf.getName();
+                h.title.setText(fileName != null && !fileName.isEmpty() ? fileName : vf.getAbsolutePath());
+                String ext = StorageHelper.getExtension(fileName);
+                int colorRes = ".mp4".equalsIgnoreCase(ext) ? R.color.badge_mp4
+                        : (".webm".equalsIgnoreCase(ext) ? R.color.badge_webm : R.color.badge_mkv);
+                h.badgeBg.setColor(ContextCompat.getColor(ctx, colorRes));
                 h.badge.setVisibility(View.VISIBLE);
-                h.badge.setText("…");
-            } else if (info.videoCount > 0) {
-                h.badge.setVisibility(View.VISIBLE);
-                h.badge.setText(info.videoCount == 1 ? "1 video" : info.videoCount + " videos");
-            } else {
-                h.badge.setVisibility(View.GONE);
+                h.badge.setText(StorageHelper.formatSize(vf.length()));
+                h.itemView.setOnClickListener(v -> {
+                    if (videoListener != null) videoListener.onVideoClick(vf);
+                });
             }
-            h.itemView.setOnClickListener(v -> listener.onClick(info));
         }
 
         @Override
@@ -1117,12 +1218,17 @@ public class MainActivity extends AppCompatActivity {
         }
 
         static class VH extends RecyclerView.ViewHolder {
+            final ImageView icon;
             final TextView title;
             final TextView badge;
-            VH(@NonNull View itemView, TextView title, TextView badge) {
+            final GradientDrawable badgeBg;
+
+            VH(@NonNull View itemView, ImageView icon, TextView title, TextView badge, GradientDrawable badgeBg) {
                 super(itemView);
+                this.icon = icon;
                 this.title = title;
                 this.badge = badge;
+                this.badgeBg = badgeBg;
             }
         }
     }
