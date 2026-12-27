@@ -6,9 +6,14 @@ import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.Intent;
 import android.content.IntentFilter;
+import android.graphics.Bitmap;
 import android.graphics.Color;
 import android.graphics.drawable.GradientDrawable;
+import android.media.MediaMetadataRetriever;
+import android.os.Build;
 import android.os.Bundle;
+import android.os.Handler;
+import android.os.Looper;
 import android.text.Editable;
 import android.text.TextUtils;
 import android.text.TextWatcher;
@@ -17,7 +22,6 @@ import android.view.Gravity;
 import android.view.LayoutInflater;
 import android.view.View;
 import android.view.ViewGroup;
-import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
 import android.widget.CheckBox;
 import android.widget.EditText;
@@ -25,10 +29,11 @@ import android.widget.FrameLayout;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
-import android.widget.Spinner;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import androidx.activity.result.ActivityResultLauncher;
+import androidx.activity.result.contract.ActivityResultContracts;
 import androidx.annotation.NonNull;
 import androidx.appcompat.app.AlertDialog;
 import androidx.appcompat.app.AppCompatActivity;
@@ -39,9 +44,12 @@ import androidx.recyclerview.widget.RecyclerView;
 import com.google.android.material.button.MaterialButton;
 import com.google.android.material.button.MaterialButtonToggleGroup;
 import com.google.android.material.card.MaterialCardView;
+import com.google.android.material.chip.Chip;
+import com.google.android.material.chip.ChipGroup;
 import com.google.android.material.dialog.MaterialAlertDialogBuilder;
 import com.google.android.material.materialswitch.MaterialSwitch;
 import com.google.android.material.progressindicator.LinearProgressIndicator;
+import com.google.android.material.slider.RangeSlider;
 import com.google.android.material.textfield.MaterialAutoCompleteTextView;
 import com.google.android.material.textfield.TextInputEditText;
 
@@ -60,20 +68,27 @@ import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public class RemuxActivity extends AppCompatActivity {
 
     public static final String EXTRA_VIDEO_PATH = "extra_video_path";
 
     private static final List<String> COMMON_LANGS = Arrays.asList(
-            "und", "tam", "eng", "mal", "hin", "tel", "kan", "jpn", "kor"
+            "tam", "eng", "und", "mal", "hin", "tel", "kan", "jpn", "kor"
     );
+    private static final int FILMSTRIP_COUNT = 6;
+    private static final long PREVIEW_DEBOUNCE_MS = 80L;
 
     private enum StudioMode {
         TRACKS,
         TRIM,
         CHAPTERS,
         INFO
+    }
+
+    private interface OnPathPicked {
+        void onPath(String path);
     }
 
     private String videoPath = "";
@@ -97,12 +112,40 @@ public class RemuxActivity extends AppCompatActivity {
     private TextView txtProbeError;
     private TextView txtExternalSummary;
     private RecyclerView recyclerTracks;
+
+    // Trim tab views
     private ScrollView trimContainer;
     private MaterialSwitch switchEnableTrim;
+    private FrameLayout trimPreviewFrame;
+    private ImageView imgTrimPreview;
+    private TextView txtTrimPreviewHint;
+    private TextView txtTrimPreviewTime;
+    private LinearLayout trimFilmstripContainer;
+    private RangeSlider sliderTrimRange;
+    private TextView txtTrimSelectedDuration;
     private TextInputEditText editTrimStart;
     private TextInputEditText editTrimEnd;
-    private TextInputEditText editTrimExtraRanges;
+    private MaterialButtonToggleGroup toggleTrimHandle;
     private MaterialButton btnAddTrimRange;
+    private ChipGroup chipGroupTrimRanges;
+
+    // Trim state
+    private final List<String> trimRanges = new ArrayList<>();
+    private final ImageView[] filmstripSlots = new ImageView[FILMSTRIP_COUNT];
+    private float trimDurationSec = 0f;
+    private float lastSliderStartSec = 0f;
+    private float lastSliderEndSec = 0f;
+    private boolean activeHandleIsEnd = false;
+    private boolean suppressTrimSync = false;
+    private boolean trimUserEdited = false;
+    private boolean trimPreviewInitialized = false;
+    private boolean trimPreviewFailed = false;
+    private MediaMetadataRetriever trimRetriever;
+    private ExecutorService previewExecutor;
+    private final AtomicInteger previewGeneration = new AtomicInteger(0);
+    private final Handler mainHandler = new Handler(Looper.getMainLooper());
+    private Runnable pendingPreviewRunnable;
+
     private ScrollView infoContainer;
     private TextView txtMediaInfo;
     private MaterialButton btnAddExternal;
@@ -116,6 +159,26 @@ public class RemuxActivity extends AppCompatActivity {
     private LinearProgressIndicator progressDialogBar;
     private TextView txtProgressTail;
     private boolean receiverRegistered = false;
+
+    // Active external-track dialog picker hooks
+    private TextInputEditText activeExternalPathEdit;
+    private OnPathPicked activeExternalPathCallback;
+
+    private final ActivityResultLauncher<String[]> externalFilePickerLauncher =
+            registerForActivityResult(new ActivityResultContracts.OpenDocument(), uri -> {
+                if (uri == null || isFinishing() || isDestroyed()) return;
+                String resolved = StorageHelper.resolveSafUriToPath(this, uri);
+                if (resolved != null && !resolved.trim().isEmpty()) {
+                    if (activeExternalPathEdit != null) {
+                        activeExternalPathEdit.setText(resolved);
+                    }
+                    if (activeExternalPathCallback != null) {
+                        activeExternalPathCallback.onPath(resolved);
+                    }
+                } else {
+                    Toast.makeText(this, "Could not resolve file path; please paste it manually", Toast.LENGTH_LONG).show();
+                }
+            });
 
     private final BroadcastReceiver jobReceiver = new BroadcastReceiver() {
         @Override
@@ -148,12 +211,22 @@ public class RemuxActivity extends AppCompatActivity {
         txtProbeError = findViewById(R.id.txtProbeError);
         txtExternalSummary = findViewById(R.id.txtExternalSummary);
         recyclerTracks = findViewById(R.id.recyclerTracks);
+
         trimContainer = findViewById(R.id.trimContainer);
         switchEnableTrim = findViewById(R.id.switchEnableTrim);
+        trimPreviewFrame = findViewById(R.id.trimPreviewFrame);
+        imgTrimPreview = findViewById(R.id.imgTrimPreview);
+        txtTrimPreviewHint = findViewById(R.id.txtTrimPreviewHint);
+        txtTrimPreviewTime = findViewById(R.id.txtTrimPreviewTime);
+        trimFilmstripContainer = findViewById(R.id.trimFilmstripContainer);
+        sliderTrimRange = findViewById(R.id.sliderTrimRange);
+        txtTrimSelectedDuration = findViewById(R.id.txtTrimSelectedDuration);
         editTrimStart = findViewById(R.id.editTrimStart);
         editTrimEnd = findViewById(R.id.editTrimEnd);
-        editTrimExtraRanges = findViewById(R.id.editTrimExtraRanges);
+        toggleTrimHandle = findViewById(R.id.toggleTrimHandle);
         btnAddTrimRange = findViewById(R.id.btnAddTrimRange);
+        chipGroupTrimRanges = findViewById(R.id.chipGroupTrimRanges);
+
         infoContainer = findViewById(R.id.infoContainer);
         txtMediaInfo = findViewById(R.id.txtMediaInfo);
         btnAddExternal = findViewById(R.id.btnAddExternal);
@@ -181,17 +254,7 @@ public class RemuxActivity extends AppCompatActivity {
         btnExtractChecked.setOnClickListener(v -> startBatchExtractConfirm());
         btnRunRemux.setOnClickListener(v -> onPrimaryActionClicked());
 
-        btnAddTrimRange.setOnClickListener(v -> {
-            if (editTrimExtraRanges == null) return;
-            String cur = editTrimExtraRanges.getText() != null ? editTrimExtraRanges.getText().toString().trim() : "";
-            String addition = cur.isEmpty() ? "+00:00:00-00:00:00" : (cur + ",+00:00:00-00:00:00");
-            editTrimExtraRanges.setText(addition);
-            editTrimExtraRanges.setSelection(addition.length());
-            if (switchEnableTrim != null && !switchEnableTrim.isChecked()) {
-                switchEnableTrim.setChecked(true);
-            }
-        });
-
+        setupTrimControls();
         setupModeToggle();
 
         IntentFilter filter = new IntentFilter(RemuxService.ACTION_JOB_UPDATE);
@@ -209,6 +272,569 @@ public class RemuxActivity extends AppCompatActivity {
             set.addAll(StorageHelper.LANG_LABELS.keySet());
         }
         return new ArrayList<>(set);
+    }
+
+    private void setupTrimControls() {
+        if (trimFilmstripContainer != null) {
+            trimFilmstripContainer.removeAllViews();
+            for (int i = 0; i < FILMSTRIP_COUNT; i++) {
+                ImageView iv = new ImageView(this);
+                LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
+                        0, ViewGroup.LayoutParams.MATCH_PARENT, 1f);
+                iv.setLayoutParams(lp);
+                iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                iv.setBackgroundColor(Color.parseColor("#1A1A1A"));
+                trimFilmstripContainer.addView(iv);
+                filmstripSlots[i] = iv;
+            }
+        }
+
+        if (sliderTrimRange != null) {
+            sliderTrimRange.setValueFrom(0f);
+            sliderTrimRange.setValueTo(100f);
+            sliderTrimRange.setValues(0f, 100f);
+            lastSliderStartSec = 0f;
+            lastSliderEndSec = 100f;
+
+            sliderTrimRange.addOnChangeListener((slider, value, fromUser) -> {
+                if (!fromUser || suppressTrimSync) return;
+                List<Float> vals = slider.getValues();
+                if (vals == null || vals.size() < 2) return;
+                float startSec = vals.get(0);
+                float endSec = vals.get(1);
+
+                float deltaStart = Math.abs(startSec - lastSliderStartSec);
+                float deltaEnd = Math.abs(endSec - lastSliderEndSec);
+                if (deltaEnd > deltaStart) {
+                    activeHandleIsEnd = true;
+                    if (toggleTrimHandle != null) toggleTrimHandle.check(R.id.btnTrimHandleEnd);
+                } else if (deltaStart > 0f) {
+                    activeHandleIsEnd = false;
+                    if (toggleTrimHandle != null) toggleTrimHandle.check(R.id.btnTrimHandleStart);
+                }
+
+                lastSliderStartSec = startSec;
+                lastSliderEndSec = endSec;
+                trimUserEdited = true;
+
+                suppressTrimSync = true;
+                if (editTrimStart != null) {
+                    editTrimStart.setText(formatSecToTimestamp(startSec, false));
+                }
+                if (editTrimEnd != null) {
+                    editTrimEnd.setText(formatSecToTimestamp(endSec, false));
+                }
+                suppressTrimSync = false;
+
+                if (switchEnableTrim != null && !switchEnableTrim.isChecked()) {
+                    switchEnableTrim.setChecked(true);
+                }
+                updateTrimSelectedDurationLabel(startSec, endSec);
+                float targetSec = activeHandleIsEnd ? endSec : startSec;
+                schedulePreviewFrame(targetSec, activeHandleIsEnd,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC, PREVIEW_DEBOUNCE_MS);
+            });
+
+            sliderTrimRange.addOnSliderTouchListener(new RangeSlider.OnSliderTouchListener() {
+                @Override
+                public void onStartTrackingTouch(@NonNull RangeSlider slider) {
+                }
+
+                @Override
+                public void onStopTrackingTouch(@NonNull RangeSlider slider) {
+                    List<Float> vals = slider.getValues();
+                    if (vals == null || vals.size() < 2) return;
+                    float targetSec = activeHandleIsEnd ? vals.get(1) : vals.get(0);
+                    schedulePreviewFrame(targetSec, activeHandleIsEnd,
+                            MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 0L);
+                }
+            });
+        }
+
+        if (toggleTrimHandle != null) {
+            toggleTrimHandle.addOnButtonCheckedListener((group, checkedId, isChecked) -> {
+                if (!isChecked) return;
+                activeHandleIsEnd = (checkedId == R.id.btnTrimHandleEnd);
+                float targetSec = activeHandleIsEnd ? lastSliderEndSec : lastSliderStartSec;
+                schedulePreviewFrame(targetSec, activeHandleIsEnd,
+                        MediaMetadataRetriever.OPTION_CLOSEST_SYNC, 0L);
+            });
+        }
+
+        bindNudgeButton(R.id.btnTrimM5s, -5.0f);
+        bindNudgeButton(R.id.btnTrimM1s, -1.0f);
+        bindNudgeButton(R.id.btnTrimM01s, -0.1f);
+        bindNudgeButton(R.id.btnTrimP01s, 0.1f);
+        bindNudgeButton(R.id.btnTrimP1s, 1.0f);
+        bindNudgeButton(R.id.btnTrimP5s, 5.0f);
+
+        if (editTrimStart != null) {
+            editTrimStart.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                @Override
+                public void afterTextChanged(Editable s) {
+                    if (suppressTrimSync) return;
+                    trimUserEdited = true;
+                    onManualTrimTextChanged(false);
+                }
+            });
+        }
+
+        if (editTrimEnd != null) {
+            editTrimEnd.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                @Override
+                public void afterTextChanged(Editable s) {
+                    if (suppressTrimSync) return;
+                    trimUserEdited = true;
+                    onManualTrimTextChanged(true);
+                }
+            });
+        }
+
+        if (btnAddTrimRange != null) {
+            btnAddTrimRange.setOnClickListener(v -> addCurrentTrimRangeChip());
+        }
+    }
+
+    private void bindNudgeButton(int viewId, float deltaSec) {
+        View btn = findViewById(viewId);
+        if (btn != null) {
+            btn.setOnClickListener(v -> nudgeActiveTrimHandle(deltaSec));
+        }
+    }
+
+    private void nudgeActiveTrimHandle(float deltaSec) {
+        float maxSec = trimDurationSec > 0f ? trimDurationSec : Math.max(1f, lastSliderEndSec);
+        float startSec = lastSliderStartSec;
+        float endSec = lastSliderEndSec;
+
+        if (activeHandleIsEnd) {
+            endSec = Math.max(Math.min(maxSec, startSec + 0.1f), Math.min(maxSec, endSec + deltaSec));
+        } else {
+            startSec = Math.max(0f, Math.min(Math.max(0f, endSec - 0.1f), startSec + deltaSec));
+        }
+        startSec = Math.round(startSec * 10f) / 10f;
+        endSec = Math.round(endSec * 10f) / 10f;
+
+        lastSliderStartSec = startSec;
+        lastSliderEndSec = endSec;
+        trimUserEdited = true;
+
+        suppressTrimSync = true;
+        if (sliderTrimRange != null && trimDurationSec > 0f) {
+            float sliderMax = sliderTrimRange.getValueTo();
+            float sClamped = Math.max(0f, Math.min(startSec, sliderMax));
+            float eClamped = Math.max(sClamped, Math.min(endSec, sliderMax));
+            sliderTrimRange.setValues(sClamped, eClamped);
+        }
+        boolean showTenths = Math.abs(deltaSec) < 0.5f;
+        if (editTrimStart != null) {
+            editTrimStart.setText(formatSecToTimestamp(startSec, showTenths || hasFraction(startSec)));
+        }
+        if (editTrimEnd != null) {
+            editTrimEnd.setText(formatSecToTimestamp(endSec, showTenths || hasFraction(endSec)));
+        }
+        suppressTrimSync = false;
+
+        if (switchEnableTrim != null && !switchEnableTrim.isChecked()) {
+            switchEnableTrim.setChecked(true);
+        }
+        updateTrimSelectedDurationLabel(startSec, endSec);
+
+        float targetSec = activeHandleIsEnd ? endSec : startSec;
+        int option = Math.abs(deltaSec) < 0.5f
+                ? MediaMetadataRetriever.OPTION_CLOSEST
+                : MediaMetadataRetriever.OPTION_CLOSEST_SYNC;
+        schedulePreviewFrame(targetSec, activeHandleIsEnd, option, 0L);
+    }
+
+    private void onManualTrimTextChanged(boolean editedEnd) {
+        String rawStart = editTrimStart != null && editTrimStart.getText() != null
+                ? editTrimStart.getText().toString().trim() : "";
+        String rawEnd = editTrimEnd != null && editTrimEnd.getText() != null
+                ? editTrimEnd.getText().toString().trim() : "";
+
+        Float parsedStart = rawStart.isEmpty() ? 0f : parseTimestampToSec(rawStart);
+        Float parsedEnd = rawEnd.isEmpty() ? (trimDurationSec > 0f ? trimDurationSec : null) : parseTimestampToSec(rawEnd);
+
+        if (parsedStart == null || parsedEnd == null) return;
+        float maxSec = trimDurationSec > 0f ? trimDurationSec : Math.max(1f, parsedEnd);
+        float s = Math.max(0f, Math.min(parsedStart, maxSec));
+        float e = Math.max(s, Math.min(parsedEnd, maxSec));
+
+        lastSliderStartSec = s;
+        lastSliderEndSec = e;
+        activeHandleIsEnd = editedEnd;
+        if (toggleTrimHandle != null) {
+            toggleTrimHandle.check(editedEnd ? R.id.btnTrimHandleEnd : R.id.btnTrimHandleStart);
+        }
+
+        if (sliderTrimRange != null && trimDurationSec > 0f) {
+            suppressTrimSync = true;
+            float sliderMax = sliderTrimRange.getValueTo();
+            float sClamped = Math.max(0f, Math.min(s, sliderMax));
+            float eClamped = Math.max(sClamped, Math.min(e, sliderMax));
+            sliderTrimRange.setValues(sClamped, eClamped);
+            suppressTrimSync = false;
+        }
+        updateTrimSelectedDurationLabel(s, e);
+        schedulePreviewFrame(editedEnd ? e : s, editedEnd,
+                MediaMetadataRetriever.OPTION_CLOSEST_SYNC, PREVIEW_DEBOUNCE_MS);
+    }
+
+    private void addCurrentTrimRangeChip() {
+        if (chipGroupTrimRanges == null) return;
+        String rawStart = editTrimStart != null && editTrimStart.getText() != null
+                ? editTrimStart.getText().toString().trim() : "";
+        String rawEnd = editTrimEnd != null && editTrimEnd.getText() != null
+                ? editTrimEnd.getText().toString().trim() : "";
+
+        String normStart = rawStart.isEmpty() ? "00:00:00" : normalizeTrimTimestamp(rawStart);
+        if (normStart == null) {
+            Toast.makeText(this, "Invalid start time (use HH:MM:SS or MM:SS)", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        String normEnd = "";
+        if (!rawEnd.isEmpty()) {
+            normEnd = normalizeTrimTimestamp(rawEnd);
+            if (normEnd == null) {
+                Toast.makeText(this, "Invalid end time (use HH:MM:SS or MM:SS)", Toast.LENGTH_SHORT).show();
+                return;
+            }
+        } else if (trimDurationSec > 0f) {
+            normEnd = formatSecToTimestamp(trimDurationSec, false);
+        }
+        if (normEnd.isEmpty()) {
+            Toast.makeText(this, "Enter an end time before adding a range", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        String spec = normStart + "-" + normEnd;
+        if (trimRanges.contains(spec)) {
+            Toast.makeText(this, "Range already added", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        trimRanges.add(spec);
+
+        Chip chip = new Chip(this);
+        chip.setText(normStart + " – " + normEnd);
+        chip.setCloseIconVisible(true);
+        chip.setClickable(false);
+        chip.setCheckable(false);
+        chip.setOnCloseIconClickListener(v -> {
+            trimRanges.remove(spec);
+            chipGroupTrimRanges.removeView(chip);
+        });
+        chipGroupTrimRanges.addView(chip);
+
+        if (switchEnableTrim != null && !switchEnableTrim.isChecked()) {
+            switchEnableTrim.setChecked(true);
+        }
+    }
+
+    private void syncTrimSliderBoundsFromDuration(long durationMs) {
+        if (durationMs <= 0L) return;
+        float newDurSec = Math.max(1f, durationMs / 1000f);
+        trimDurationSec = newDurSec;
+
+        if (sliderTrimRange == null) return;
+        suppressTrimSync = true;
+        sliderTrimRange.setValueFrom(0f);
+        sliderTrimRange.setValueTo(newDurSec);
+
+        float startSec;
+        float endSec;
+        if (!trimUserEdited) {
+            startSec = 0f;
+            endSec = newDurSec;
+            if (editTrimStart != null) editTrimStart.setText(formatSecToTimestamp(startSec, false));
+            if (editTrimEnd != null) editTrimEnd.setText(formatSecToTimestamp(endSec, false));
+        } else {
+            startSec = Math.max(0f, Math.min(lastSliderStartSec, newDurSec));
+            endSec = Math.max(startSec, Math.min(lastSliderEndSec, newDurSec));
+        }
+        lastSliderStartSec = startSec;
+        lastSliderEndSec = endSec;
+        sliderTrimRange.setValues(startSec, endSec);
+        suppressTrimSync = false;
+
+        updateTrimSelectedDurationLabel(startSec, endSec);
+    }
+
+    private void updateTrimSelectedDurationLabel(float startSec, float endSec) {
+        if (txtTrimSelectedDuration == null) return;
+        float dur = Math.max(0f, endSec - startSec);
+        txtTrimSelectedDuration.setText("Selected: " + formatDurationShort(dur));
+    }
+
+    private void ensureTrimPreviewInitialized() {
+        if (trimPreviewFrame != null) {
+            trimPreviewFrame.post(() -> {
+                if (isFinishing() || isDestroyed()) return;
+                int w = trimPreviewFrame.getWidth();
+                if (w > 0) {
+                    ViewGroup.LayoutParams lp = trimPreviewFrame.getLayoutParams();
+                    if (lp != null) {
+                        int targetH = Math.round(w * 9f / 16f);
+                        if (lp.height != targetH) {
+                            lp.height = targetH;
+                            trimPreviewFrame.setLayoutParams(lp);
+                        }
+                    }
+                }
+            });
+        }
+
+        if (probedDurationNs > 0L && trimDurationSec <= 0f) {
+            syncTrimSliderBoundsFromDuration(probedDurationNs / 1_000_000L);
+        }
+
+        if (trimPreviewInitialized) return;
+        trimPreviewInitialized = true;
+
+        if (txtTrimPreviewHint != null) {
+            txtTrimPreviewHint.setText("Loading frame preview…");
+            txtTrimPreviewHint.setVisibility(View.VISIBLE);
+        }
+
+        if (previewExecutor == null || previewExecutor.isShutdown()) {
+            previewExecutor = Executors.newSingleThreadExecutor();
+        }
+        previewExecutor.execute(() -> {
+            MediaMetadataRetriever retriever = null;
+            try {
+                retriever = new MediaMetadataRetriever();
+                retriever.setDataSource(videoPath);
+                trimRetriever = retriever;
+
+                long durationMs = probedDurationNs > 0L ? (probedDurationNs / 1_000_000L) : 0L;
+                if (durationMs <= 0L) {
+                    String durStr = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION);
+                    if (durStr != null) {
+                        try {
+                            durationMs = Long.parseLong(durStr.trim());
+                        } catch (NumberFormatException ignored) {
+                        }
+                    }
+                }
+                final long finalDurationMs = durationMs;
+                if (finalDurationMs > 0L) {
+                    runOnUiThread(() -> {
+                        if (!isFinishing() && !isDestroyed()) {
+                            syncTrimSliderBoundsFromDuration(finalDurationMs);
+                        }
+                    });
+                }
+
+                // Load 6 evenly spaced keyframes for filmstrip
+                int loadedCount = 0;
+                for (int i = 0; i < FILMSTRIP_COUNT; i++) {
+                    if (isFinishing() || isDestroyed()) return;
+                    long timeUs = finalDurationMs > 0L
+                            ? (long) (((i + 0.5) / FILMSTRIP_COUNT) * finalDurationMs * 1000L)
+                            : (i * 1_000_000L);
+                    Bitmap thumb = decodeScaledFrame(
+                            retriever, timeUs, 160, 90, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                    if (thumb != null) {
+                        loadedCount++;
+                        final int slotIdx = i;
+                        final Bitmap finalThumb = thumb;
+                        runOnUiThread(() -> {
+                            if (isFinishing() || isDestroyed()) {
+                                finalThumb.recycle();
+                                return;
+                            }
+                            if (slotIdx < filmstripSlots.length && filmstripSlots[slotIdx] != null) {
+                                filmstripSlots[slotIdx].setImageBitmap(finalThumb);
+                            }
+                        });
+                    }
+                }
+
+                // Load initial preview frame at current start position
+                long initialUs = (long) (Math.max(0f, lastSliderStartSec) * 1_000_000L);
+                Bitmap initialFrame = decodeScaledFrame(
+                        retriever, initialUs, 640, 360, MediaMetadataRetriever.OPTION_CLOSEST_SYNC);
+                final boolean anySuccess = (loadedCount > 0 || initialFrame != null);
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) {
+                        if (initialFrame != null) initialFrame.recycle();
+                        return;
+                    }
+                    if (initialFrame != null && imgTrimPreview != null) {
+                        imgTrimPreview.setImageBitmap(initialFrame);
+                        if (txtTrimPreviewHint != null) txtTrimPreviewHint.setVisibility(View.GONE);
+                        if (txtTrimPreviewTime != null) {
+                            txtTrimPreviewTime.setText("Start • " + formatSecToTimestamp(lastSliderStartSec, false));
+                        }
+                    } else if (!anySuccess) {
+                        trimPreviewFailed = true;
+                        if (txtTrimPreviewHint != null) {
+                            txtTrimPreviewHint.setText("Preview unavailable for this codec — slider & trim still work");
+                            txtTrimPreviewHint.setVisibility(View.VISIBLE);
+                        }
+                    }
+                });
+            } catch (Throwable t) {
+                trimPreviewFailed = true;
+                if (retriever != null && trimRetriever == null) {
+                    try {
+                        retriever.release();
+                    } catch (Exception ignored) {
+                    }
+                }
+                runOnUiThread(() -> {
+                    if (isFinishing() || isDestroyed()) return;
+                    if (txtTrimPreviewHint != null) {
+                        txtTrimPreviewHint.setText("Preview unavailable for this codec — slider & trim still work");
+                        txtTrimPreviewHint.setVisibility(View.VISIBLE);
+                    }
+                });
+            }
+        });
+    }
+
+    private void schedulePreviewFrame(float sec, boolean isEndHandle, int option, long delayMs) {
+        if (txtTrimPreviewTime != null) {
+            String prefix = isEndHandle ? "End • " : "Start • ";
+            txtTrimPreviewTime.setText(prefix + formatSecToTimestamp(sec, hasFraction(sec)));
+        }
+        if (trimPreviewFailed || !trimPreviewInitialized) return;
+
+        if (pendingPreviewRunnable != null) {
+            mainHandler.removeCallbacks(pendingPreviewRunnable);
+        }
+        final int gen = previewGeneration.incrementAndGet();
+        final long timeUs = (long) (Math.max(0f, sec) * 1_000_000L);
+
+        pendingPreviewRunnable = () -> {
+            if (gen != previewGeneration.get() || isFinishing() || isDestroyed()) return;
+            if (previewExecutor == null || previewExecutor.isShutdown()) return;
+            previewExecutor.execute(() -> {
+                if (gen != previewGeneration.get() || isFinishing() || isDestroyed()) return;
+                if (trimRetriever == null) return;
+                try {
+                    Bitmap frame = decodeScaledFrame(trimRetriever, timeUs, 640, 360, option);
+                    if (frame == null) return;
+                    if (gen != previewGeneration.get()) {
+                        frame.recycle();
+                        return;
+                    }
+                    runOnUiThread(() -> {
+                        if (gen != previewGeneration.get() || isFinishing() || isDestroyed()) {
+                            frame.recycle();
+                            return;
+                        }
+                        if (imgTrimPreview != null) {
+                            imgTrimPreview.setImageBitmap(frame);
+                        }
+                        if (txtTrimPreviewHint != null) {
+                            txtTrimPreviewHint.setVisibility(View.GONE);
+                        }
+                    });
+                } catch (Throwable ignored) {
+                }
+            });
+        };
+
+        if (delayMs <= 0L) {
+            mainHandler.post(pendingPreviewRunnable);
+        } else {
+            mainHandler.postDelayed(pendingPreviewRunnable, delayMs);
+        }
+    }
+
+    private static Bitmap decodeScaledFrame(
+            MediaMetadataRetriever retriever,
+            long timeUs,
+            int reqW,
+            int reqH,
+            int option
+    ) {
+        if (retriever == null) return null;
+        long safeTimeUs = Math.max(0L, timeUs);
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            return retriever.getScaledFrameAtTime(safeTimeUs, option, reqW, reqH);
+        }
+        Bitmap raw = retriever.getFrameAtTime(safeTimeUs, option);
+        if (raw == null) return null;
+        int w = raw.getWidth();
+        int h = raw.getHeight();
+        if (w <= reqW && h <= reqH) return raw;
+        float scale = Math.min((float) reqW / Math.max(1, w), (float) reqH / Math.max(1, h));
+        int nw = Math.max(1, Math.round(w * scale));
+        int nh = Math.max(1, Math.round(h * scale));
+        Bitmap scaled = Bitmap.createScaledBitmap(raw, nw, nh, true);
+        if (scaled != raw) raw.recycle();
+        return scaled;
+    }
+
+    private static boolean hasFraction(float sec) {
+        return Math.abs(sec - Math.round(sec)) >= 0.05f;
+    }
+
+    private static String formatSecToTimestamp(float sec, boolean includeTenths) {
+        float safe = Math.max(0f, sec);
+        int totalTenths = Math.round(safe * 10f);
+        int tenths = totalTenths % 10;
+        int totalSec = totalTenths / 10;
+        int h = totalSec / 3600;
+        int m = (totalSec % 3600) / 60;
+        int s = totalSec % 60;
+        if (includeTenths && tenths != 0) {
+            return String.format(Locale.US, "%02d:%02d:%02d.%d", h, m, s, tenths);
+        }
+        return String.format(Locale.US, "%02d:%02d:%02d", h, m, s);
+    }
+
+    private static String formatDurationShort(float sec) {
+        int totalSec = Math.max(0, Math.round(sec));
+        int h = totalSec / 3600;
+        int m = (totalSec % 3600) / 60;
+        int s = totalSec % 60;
+        if (h > 0) {
+            return String.format(Locale.US, "%d:%02d:%02d", h, m, s);
+        }
+        return String.format(Locale.US, "%02d:%02d", m, s);
+    }
+
+    private static Float parseTimestampToSec(String raw) {
+        if (raw == null) return null;
+        String s = raw.trim();
+        if (s.isEmpty()) return null;
+        float frac = 0f;
+        int dot = s.indexOf('.');
+        if (dot >= 0) {
+            String fracStr = s.substring(dot);
+            if (!fracStr.matches("\\.\\d{1,3}")) return null;
+            try {
+                frac = Float.parseFloat("0" + fracStr);
+            } catch (NumberFormatException ignored) {
+                return null;
+            }
+            s = s.substring(0, dot);
+        }
+        String[] segs = s.split(":");
+        try {
+            if (segs.length == 2) {
+                int m = Integer.parseInt(segs[0]);
+                int sec = Integer.parseInt(segs[1]);
+                if (m < 0 || sec < 0 || sec >= 60) return null;
+                return m * 60f + sec + frac;
+            } else if (segs.length == 3) {
+                int h = Integer.parseInt(segs[0]);
+                int m = Integer.parseInt(segs[1]);
+                int sec = Integer.parseInt(segs[2]);
+                if (h < 0 || m < 0 || m >= 60 || sec < 0 || sec >= 60) return null;
+                return h * 3600f + m * 60f + sec + frac;
+            }
+        } catch (NumberFormatException ignored) {
+            return null;
+        }
+        return null;
     }
 
     private void setupModeToggle() {
@@ -247,6 +873,7 @@ public class RemuxActivity extends AppCompatActivity {
             btnAddExternal.setVisibility(View.GONE);
             btnExtractChecked.setVisibility(View.GONE);
             btnRunRemux.setText("Review & Run");
+            ensureTrimPreviewInitialized();
         } else if (mode == StudioMode.CHAPTERS) {
             txtModeHint.setText("Edit chapters and toggle <1s in-place update for MKV files.");
             recyclerTracks.setVisibility(View.VISIBLE);
@@ -331,6 +958,9 @@ public class RemuxActivity extends AppCompatActivity {
                     return;
                 }
                 probedDurationNs = res.durationNs;
+                if (probedDurationNs > 0L) {
+                    syncTrimSliderBoundsFromDuration(probedDurationNs / 1_000_000L);
+                }
                 tracks.clear();
                 if (res.tracks != null) {
                     for (ToolModels.TrackInfo t : res.tracks) {
@@ -379,73 +1009,87 @@ public class RemuxActivity extends AppCompatActivity {
 
     private void showAddExternalDialog() {
         View view = LayoutInflater.from(this).inflate(R.layout.dialog_external_media, null);
-        Spinner spFile = view.findViewById(R.id.spinnerExternalFile);
-        EditText editPath = view.findViewById(R.id.editExternalPath);
-        Spinner spLang = view.findViewById(R.id.spinnerExternalLang);
-        EditText editCustomLang = view.findViewById(R.id.editCustomLang);
-        EditText editDelay = view.findViewById(R.id.editExternalDelay);
-        EditText editTid = view.findViewById(R.id.editExternalTrackId);
-        CheckBox chkDef = view.findViewById(R.id.checkExternalDefault);
+        MaterialAutoCompleteTextView autoFile = view.findViewById(R.id.autoExternalFile);
+        MaterialButton btnPick = view.findViewById(R.id.btnPickExternalFile);
+        TextInputEditText editPath = view.findViewById(R.id.editExternalPath);
+        MaterialAutoCompleteTextView autoLang = view.findViewById(R.id.autoExternalLang);
+        TextInputEditText editTitle = view.findViewById(R.id.editExternalTitle);
+        TextInputEditText editDelay = view.findViewById(R.id.editExternalDelay);
+        MaterialSwitch chkDef = view.findViewById(R.id.checkExternalDefault);
+
+        final int[] probedTrackId = new int[]{0};
+
+        OnPathPicked probeIfMka = path -> {
+            probedTrackId[0] = 0;
+            if (path != null && ".mka".equals(StorageHelper.getExtension(path))
+                    && executor != null && !executor.isShutdown()) {
+                executor.execute(() -> {
+                    TrackParser.ProbeResult pr = TrackParser.probe(RemuxActivity.this, path);
+                    if (pr != null && pr.tracks != null && !pr.tracks.isEmpty()) {
+                        probedTrackId[0] = pr.tracks.get(0).id;
+                    }
+                });
+            }
+        };
 
         Set<String> exts = new HashSet<>(StorageHelper.MOVIE_AUDIO_EXTS);
         exts.addAll(StorageHelper.SUB_EXTS);
         List<ToolModels.FileItem> found = StorageHelper.listFiles(exts, null);
         List<String> fileLabels = new ArrayList<>();
-        fileLabels.add("-- Select scanned audio/sub --");
         for (ToolModels.FileItem f : found) {
             fileLabels.add(f.name + " (" + StorageHelper.shortDisplayName(f.path) + ")");
         }
-        spFile.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, fileLabels));
-
-        List<String> langKeys = new ArrayList<>(StorageHelper.LANG_LABELS.keySet());
-        spLang.setAdapter(new ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, langKeys));
-
-        spFile.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
-            @Override
-            public void onItemSelected(AdapterView<?> parent, View v, int position, long id) {
-                if (position > 0 && position - 1 < found.size()) {
-                    String p = found.get(position - 1).path;
-                    editPath.setText(p);
-                    if (StorageHelper.getExtension(p).equals(".mka") && executor != null && !executor.isShutdown()) {
-                        executor.execute(() -> {
-                            TrackParser.ProbeResult pr = TrackParser.probe(RemuxActivity.this, p);
-                            if (pr != null && pr.tracks != null && !pr.tracks.isEmpty()) {
-                                int firstId = pr.tracks.get(0).id;
-                                runOnUiThread(() -> {
-                                    if (!isFinishing() && !isDestroyed()) {
-                                        editTid.setText(String.valueOf(firstId));
-                                    }
-                                });
-                            }
-                        });
-                    }
-                }
+        ArrayAdapter<String> fileAdapter = new ArrayAdapter<>(
+                this, android.R.layout.simple_dropdown_item_1line, fileLabels);
+        autoFile.setAdapter(fileAdapter);
+        autoFile.setOnItemClickListener((parent, v, position, id) -> {
+            if (position >= 0 && position < found.size()) {
+                String p = found.get(position).path;
+                editPath.setText(p);
+                probeIfMka.onPath(p);
             }
-            @Override public void onNothingSelected(AdapterView<?> parent) {}
         });
 
-        new MaterialAlertDialogBuilder(this)
+        List<String> langOptions = buildLanguageOptions();
+        ArrayAdapter<String> langAdapter = new ArrayAdapter<>(
+                this, android.R.layout.simple_dropdown_item_1line, langOptions);
+        autoLang.setAdapter(langAdapter);
+        autoLang.setText("und", false);
+
+        activeExternalPathEdit = editPath;
+        activeExternalPathCallback = probeIfMka;
+
+        btnPick.setOnClickListener(v -> externalFilePickerLauncher.launch(
+                new String[]{"audio/*", "application/octet-stream", "*/*"}));
+
+        AlertDialog dialog = new MaterialAlertDialogBuilder(this)
                 .setTitle("Add External Track")
-                .setMessage(StorageHelper.HIDDEN_AUDIO_TIP)
                 .setView(view)
                 .setPositiveButton("Add", (d, w) -> {
-                    String p = editPath.getText().toString().trim();
+                    String p = editPath.getText() != null ? editPath.getText().toString().trim() : "";
                     if (p.isEmpty() || !new File(p).exists()) {
                         Toast.makeText(this, "File not found", Toast.LENGTH_SHORT).show();
                         return;
                     }
                     String ext = StorageHelper.getExtension(p);
                     String type = StorageHelper.SUB_EXTS.contains(ext) ? "subtitles" : "audio";
-                    String lang = editCustomLang.getText().toString().trim();
-                    if (lang.isEmpty()) lang = String.valueOf(spLang.getSelectedItem());
-                    int delay = parseDelay(editDelay.getText().toString());
-                    int tid = parseDelay(editTid.getText().toString());
-                    String label = StorageHelper.langLabel(lang);
+                    String langRaw = autoLang.getText() != null ? autoLang.getText().toString().trim().toLowerCase(Locale.US) : "";
+                    String lang = langRaw.isEmpty() ? "und" : langRaw;
+                    String titleRaw = editTitle.getText() != null ? editTitle.getText().toString().trim() : "";
+                    String label = titleRaw.isEmpty() ? StorageHelper.langLabel(lang) : titleRaw;
+                    int delay = parseDelay(editDelay.getText() != null ? editDelay.getText().toString() : "0");
+                    int tid = probedTrackId[0];
                     externals.add(new ToolModels.ExternalInput(p, tid, type, lang, label, delay, chkDef.isChecked()));
                     updateExternalSummary();
                 })
                 .setNegativeButton(R.string.action_cancel, null)
-                .show();
+                .create();
+
+        dialog.setOnDismissListener(d -> {
+            activeExternalPathEdit = null;
+            activeExternalPathCallback = null;
+        });
+        dialog.show();
     }
 
     private void updateExternalSummary() {
@@ -627,69 +1271,40 @@ public class RemuxActivity extends AppCompatActivity {
         if (switchEnableTrim == null || !switchEnableTrim.isChecked()) {
             return "";
         }
+
+        if (!trimRanges.isEmpty()) {
+            List<String> parts = new ArrayList<>();
+            for (int i = 0; i < trimRanges.size(); i++) {
+                String seg = trimRanges.get(i);
+                parts.add(i == 0 ? seg : ("+" + seg));
+            }
+            return TextUtils.join(",", parts);
+        }
+
         String rawStart = editTrimStart != null && editTrimStart.getText() != null
                 ? editTrimStart.getText().toString().trim() : "";
         String rawEnd = editTrimEnd != null && editTrimEnd.getText() != null
                 ? editTrimEnd.getText().toString().trim() : "";
-        String rawExtra = editTrimExtraRanges != null && editTrimExtraRanges.getText() != null
-                ? editTrimExtraRanges.getText().toString().trim() : "";
 
-        if (rawStart.isEmpty() && rawEnd.isEmpty() && rawExtra.isEmpty()) {
+        if (rawStart.isEmpty() && rawEnd.isEmpty()) {
             Toast.makeText(this, "Enter a trim start or end time (HH:MM:SS or MM:SS)", Toast.LENGTH_LONG).show();
             return null;
         }
 
-        List<String> parts = new ArrayList<>();
-        if (!rawStart.isEmpty() || !rawEnd.isEmpty()) {
-            String normStart = rawStart.isEmpty() ? "00:00:00" : normalizeTrimTimestamp(rawStart);
-            if (normStart == null) {
-                Toast.makeText(this, "Invalid start time: " + rawStart + " (use HH:MM:SS or MM:SS)", Toast.LENGTH_LONG).show();
+        String normStart = rawStart.isEmpty() ? "00:00:00" : normalizeTrimTimestamp(rawStart);
+        if (normStart == null) {
+            Toast.makeText(this, "Invalid start time: " + rawStart + " (use HH:MM:SS or MM:SS)", Toast.LENGTH_LONG).show();
+            return null;
+        }
+        String normEnd = "";
+        if (!rawEnd.isEmpty()) {
+            normEnd = normalizeTrimTimestamp(rawEnd);
+            if (normEnd == null) {
+                Toast.makeText(this, "Invalid end time: " + rawEnd + " (use HH:MM:SS or MM:SS)", Toast.LENGTH_LONG).show();
                 return null;
             }
-            String normEnd = "";
-            if (!rawEnd.isEmpty()) {
-                normEnd = normalizeTrimTimestamp(rawEnd);
-                if (normEnd == null) {
-                    Toast.makeText(this, "Invalid end time: " + rawEnd + " (use HH:MM:SS or MM:SS)", Toast.LENGTH_LONG).show();
-                    return null;
-                }
-            }
-            parts.add(normStart + "-" + normEnd);
         }
-
-        if (!rawExtra.isEmpty()) {
-            String[] extraTokens = rawExtra.split(",");
-            for (String token : extraTokens) {
-                String trimmed = token.trim();
-                if (trimmed.isEmpty()) continue;
-                boolean append = trimmed.startsWith("+");
-                String body = append ? trimmed.substring(1).trim() : trimmed;
-                int dash = body.indexOf('-');
-                if (dash < 0) {
-                    Toast.makeText(this, "Invalid extra range: " + trimmed + " (expected +Start-End)", Toast.LENGTH_LONG).show();
-                    return null;
-                }
-                String sRaw = body.substring(0, dash).trim();
-                String eRaw = body.substring(dash + 1).trim();
-                String sNorm = sRaw.isEmpty() ? "" : normalizeTrimTimestamp(sRaw);
-                if (!sRaw.isEmpty() && sNorm == null) {
-                    Toast.makeText(this, "Invalid range start: " + sRaw, Toast.LENGTH_LONG).show();
-                    return null;
-                }
-                String eNorm = eRaw.isEmpty() ? "" : normalizeTrimTimestamp(eRaw);
-                if (!eRaw.isEmpty() && eNorm == null) {
-                    Toast.makeText(this, "Invalid range end: " + eRaw, Toast.LENGTH_LONG).show();
-                    return null;
-                }
-                if (sNorm.isEmpty() && eNorm.isEmpty()) {
-                    Toast.makeText(this, "Empty range in extra ranges", Toast.LENGTH_LONG).show();
-                    return null;
-                }
-                parts.add((append ? "+" : "") + sNorm + "-" + eNorm);
-            }
-        }
-
-        return TextUtils.join(",", parts);
+        return normStart + "-" + normEnd;
     }
 
     private static String normalizeTrimTimestamp(String raw) {
@@ -1157,6 +1772,9 @@ public class RemuxActivity extends AppCompatActivity {
 
     @Override
     protected void onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null);
+        activeExternalPathEdit = null;
+        activeExternalPathCallback = null;
         if (receiverRegistered) {
             try {
                 unregisterReceiver(jobReceiver);
@@ -1165,6 +1783,18 @@ public class RemuxActivity extends AppCompatActivity {
             receiverRegistered = false;
         }
         if (executor != null) executor.shutdownNow();
+        if (previewExecutor != null && !previewExecutor.isShutdown()) {
+            previewExecutor.execute(() -> {
+                if (trimRetriever != null) {
+                    try {
+                        trimRetriever.release();
+                    } catch (Exception ignored) {
+                    }
+                    trimRetriever = null;
+                }
+            });
+            previewExecutor.shutdown();
+        }
         super.onDestroy();
     }
 
