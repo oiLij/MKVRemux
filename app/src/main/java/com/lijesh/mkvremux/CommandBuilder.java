@@ -21,7 +21,7 @@ public final class CommandBuilder {
             List<ToolModels.ExternalInput> externals,
             File chaptersFile
     ) {
-        return buildRemuxCommand(context, inputVideoPath, outputPath, tracks, externals, chaptersFile, false);
+        return buildRemuxCommand(context, inputVideoPath, outputPath, tracks, externals, chaptersFile, false, null);
     }
 
     public static List<String> buildRemuxCommand(
@@ -33,6 +33,19 @@ public final class CommandBuilder {
             File chaptersFile,
             boolean flushOnClose
     ) {
+        return buildRemuxCommand(context, inputVideoPath, outputPath, tracks, externals, chaptersFile, flushOnClose, null);
+    }
+
+    public static List<String> buildRemuxCommand(
+            Context context,
+            String inputVideoPath,
+            String outputPath,
+            List<ToolModels.TrackInfo> tracks,
+            List<ToolModels.ExternalInput> externals,
+            File chaptersFile,
+            boolean flushOnClose,
+            String splitPartsSpec
+    ) {
         File bin = BinaryRunner.resolveBinary(context, "libmkvmerge.so");
         List<String> cmd = new ArrayList<>();
         cmd.add(bin != null ? bin.getAbsolutePath() : "libmkvmerge.so");
@@ -43,6 +56,11 @@ public final class CommandBuilder {
             cmd.add("--flush-on-close");
         }
 
+        if (splitPartsSpec != null && !splitPartsSpec.trim().isEmpty()) {
+            cmd.add("--split");
+            cmd.add("parts:" + splitPartsSpec.trim());
+        }
+
         if (chaptersFile != null && chaptersFile.exists()) {
             cmd.add("--no-chapters");
             cmd.add("--chapters");
@@ -51,20 +69,34 @@ public final class CommandBuilder {
 
         cmd.add("-M");
 
+        List<String> keepVideoIds = new ArrayList<>();
         List<String> keepAudioIds = new ArrayList<>();
         List<String> keepSubIds = new ArrayList<>();
+        int totalVideo = 0;
         int totalAudio = 0;
         int totalSub = 0;
 
         if (tracks != null) {
             for (ToolModels.TrackInfo t : tracks) {
-                if ("audio".equalsIgnoreCase(t.type)) {
+                if ("video".equalsIgnoreCase(t.type)) {
+                    totalVideo++;
+                    if (t.keep) keepVideoIds.add(String.valueOf(t.id));
+                } else if ("audio".equalsIgnoreCase(t.type)) {
                     totalAudio++;
                     if (t.keep) keepAudioIds.add(String.valueOf(t.id));
                 } else if ("subtitles".equalsIgnoreCase(t.type)) {
                     totalSub++;
                     if (t.keep) keepSubIds.add(String.valueOf(t.id));
                 }
+            }
+        }
+
+        if (totalVideo > 0) {
+            if (keepVideoIds.isEmpty()) {
+                cmd.add("-D");
+            } else if (keepVideoIds.size() < totalVideo) {
+                cmd.add("-d");
+                cmd.add(String.join(",", keepVideoIds));
             }
         }
 
@@ -89,6 +121,14 @@ public final class CommandBuilder {
         if (tracks != null) {
             for (ToolModels.TrackInfo t : tracks) {
                 if (!t.keep) continue;
+                if (t.lang != null && !t.lang.trim().isEmpty()) {
+                    cmd.add("--language");
+                    cmd.add(t.id + ":" + t.lang.trim().toLowerCase(Locale.US));
+                }
+                if (t.title != null && !t.title.trim().isEmpty()) {
+                    cmd.add("--track-name");
+                    cmd.add(t.id + ":" + t.title.trim());
+                }
                 if (t.delayMs != 0) {
                     cmd.add("-y");
                     cmd.add(t.id + ":" + t.delayMs);
@@ -125,6 +165,74 @@ public final class CommandBuilder {
         }
 
         return cmd;
+    }
+
+    public static String suggestExtractExtension(ToolModels.TrackInfo track) {
+        if (track == null) return ".bin";
+        String type = track.type != null ? track.type.trim().toLowerCase(Locale.US) : "";
+        String codec = track.codec != null ? track.codec.trim().toUpperCase(Locale.US) : "";
+
+        if ("video".equals(type)) {
+            if (codec.contains("HEVC") || codec.contains("H265") || codec.contains("H.265") || codec.contains("MPEGH")) {
+                return ".hevc";
+            }
+            if (codec.contains("AVC") || codec.contains("H264") || codec.contains("H.264")) {
+                return ".h264";
+            }
+            if (codec.contains("VP9") || codec.contains("AV1") || codec.contains("VP8")) {
+                return ".ivf";
+            }
+            if (codec.contains("MPEG")) {
+                return ".mpg";
+            }
+            return ".bin";
+        }
+
+        if ("audio".equals(type)) {
+            if (codec.contains("EAC3") || codec.contains("E-AC-3") || codec.contains("E_AC3") || codec.contains("DDP")) {
+                return ".eac3";
+            }
+            if (codec.contains("AC3") || codec.contains("AC-3")) {
+                return ".ac3";
+            }
+            if (codec.contains("AAC")) {
+                return ".aac";
+            }
+            if (codec.contains("DTS")) {
+                return ".dts";
+            }
+            if (codec.contains("OPUS")) {
+                return ".opus";
+            }
+            if (codec.contains("FLAC")) {
+                return ".flac";
+            }
+            if (codec.contains("VORBIS")) {
+                return ".ogg";
+            }
+            if (codec.contains("MP3") || codec.contains("MPEG/L3")) {
+                return ".mp3";
+            }
+            if (codec.contains("TRUEHD") || codec.contains("MLP")) {
+                return ".thd";
+            }
+            return ".bin";
+        }
+
+        if ("subtitles".equals(type)) {
+            if (codec.contains("ASS") || codec.contains("SSA")) {
+                return ".ass";
+            }
+            if (codec.contains("PGS") || codec.contains("HDMV") || codec.contains("SUP")) {
+                return ".sup";
+            }
+            if (codec.contains("SUBRIP") || codec.contains("SRT") || codec.contains("UTF8") || codec.contains("TEXT")) {
+                return ".srt";
+            }
+            return ".srt";
+        }
+
+        return ".bin";
     }
 
     public static List<String> buildExtractCommand(Context context, String inputVideoPath, int trackId, String outputPath) {
@@ -199,6 +307,10 @@ public final class CommandBuilder {
     }
 
     public static String suggestOutputName(String inputFileName, List<String> tags) {
+        return suggestOutputName(inputFileName, tags, ".mkv");
+    }
+
+    public static String suggestOutputName(String inputFileName, List<String> tags, String extension) {
         String base = inputFileName != null ? inputFileName : "output";
         int dot = base.lastIndexOf('.');
         if (dot > 0) base = base.substring(0, dot);
@@ -213,7 +325,8 @@ public final class CommandBuilder {
         if (sb.length() == base.length()) {
             sb.append(".Remuxed");
         }
-        sb.append(".mkv");
+        String ext = (extension != null && extension.startsWith(".")) ? extension : ".mkv";
+        sb.append(ext);
         return sb.toString();
     }
 
@@ -224,12 +337,15 @@ public final class CommandBuilder {
         lines.add("Tool: " + tool);
 
         boolean hasFlushOnClose = false;
+        boolean hasNoVideo = false;
         boolean hasNoAudio = false;
         boolean hasNoSub = false;
         boolean hasChapters = false;
         String outputPath = null;
+        String videoIds = null;
         String audioIds = null;
         String subIds = null;
+        String splitSpec = null;
         int mergeCount = 0;
         List<String> extractSpecs = new ArrayList<>();
         boolean inTracksMode = false;
@@ -244,6 +360,12 @@ public final class CommandBuilder {
                 outputPath = cmd.get(++i);
             } else if ("--flush-on-close".equals(arg)) {
                 hasFlushOnClose = true;
+            } else if ("--split".equals(arg) && i + 1 < cmd.size()) {
+                splitSpec = cmd.get(++i);
+            } else if ("-D".equals(arg)) {
+                hasNoVideo = true;
+            } else if ("-d".equals(arg) && i + 1 < cmd.size()) {
+                videoIds = cmd.get(++i);
             } else if ("-A".equals(arg)) {
                 hasNoAudio = true;
             } else if ("-a".equals(arg) && i + 1 < cmd.size()) {
@@ -281,6 +403,14 @@ public final class CommandBuilder {
             if (mergeCount > 0) {
                 lines.add("Mode: Append " + (mergeCount + 1) + " files");
             }
+            if (splitSpec != null && !splitSpec.isEmpty()) {
+                lines.add("• Trim: " + formatSplitPartsForSummary(splitSpec));
+            }
+            if (hasNoVideo) {
+                lines.add("Video: Remove all");
+            } else if (videoIds != null) {
+                lines.add("Video tracks kept: " + videoIds);
+            }
             if (hasNoAudio) {
                 lines.add("Audio: Remove all");
             } else if (audioIds != null) {
@@ -301,6 +431,30 @@ public final class CommandBuilder {
         for (int i = 0; i < lines.size(); i++) {
             if (i > 0) sb.append('\n');
             sb.append(lines.get(i));
+        }
+        return sb.toString();
+    }
+
+    private static String formatSplitPartsForSummary(String splitSpec) {
+        String raw = splitSpec.startsWith("parts:") ? splitSpec.substring(6) : splitSpec;
+        String[] parts = raw.split(",");
+        StringBuilder sb = new StringBuilder();
+        for (int i = 0; i < parts.length; i++) {
+            if (i > 0) sb.append(", ");
+            String p = parts[i].trim();
+            boolean append = p.startsWith("+");
+            if (append) p = p.substring(1).trim();
+            int dash = p.indexOf('-');
+            if (dash >= 0) {
+                String start = p.substring(0, dash).trim();
+                String end = p.substring(dash + 1).trim();
+                String sLabel = start.isEmpty() ? "start" : start;
+                String eLabel = end.isEmpty() ? "end" : end;
+                if (append) sb.append("+");
+                sb.append(sLabel).append(" to ").append(eLabel);
+            } else {
+                sb.append(parts[i].trim());
+            }
         }
         return sb.toString();
     }
