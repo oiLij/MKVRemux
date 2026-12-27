@@ -984,18 +984,38 @@ public class RemuxActivity extends AppCompatActivity {
 
     private void handleDefaultChanged(ToolModels.TrackInfo chosen, boolean makeDefault) {
         if (chosen == null || chosen.type == null) return;
+        String targetType = normalizeTrackType(chosen.type);
         if (makeDefault) {
             for (ToolModels.TrackInfo t : tracks) {
-                if (t.type != null && t.type.equalsIgnoreCase(chosen.type)) {
-                    t.setDefault = (t.id == chosen.id);
-                    t.isDefault = t.setDefault;
+                if (t != null && t.type != null && normalizeTrackType(t.type).equals(targetType)) {
+                    boolean isChosen = (t == chosen || t.id == chosen.id);
+                    t.setDefault = isChosen;
+                    t.isDefault = isChosen;
                 }
             }
         } else {
             chosen.setDefault = false;
             chosen.isDefault = false;
         }
-        trackAdapter.notifyDataSetChanged();
+        if (trackAdapter != null) {
+            if (recyclerTracks != null && recyclerTracks.isComputingLayout()) {
+                recyclerTracks.post(() -> {
+                    if (!isFinishing() && !isDestroyed() && trackAdapter != null) {
+                        trackAdapter.notifyDataSetChanged();
+                    }
+                });
+            } else {
+                trackAdapter.notifyDataSetChanged();
+            }
+        }
+        refreshMediaInfo();
+    }
+
+    private static String normalizeTrackType(String type) {
+        if (type == null) return "";
+        String lower = type.trim().toLowerCase(Locale.US);
+        if ("subtitle".equals(lower) || "subtitles".equals(lower)) return "subtitles";
+        return lower;
     }
 
     private static int parseDelay(String raw) {
@@ -1912,10 +1932,10 @@ public class RemuxActivity extends AppCompatActivity {
                 h.autoLang.addTextChangedListener(h.langWatcher);
 
                 h.switchDefault.setOnCheckedChangeListener(null);
-                h.switchDefault.setEnabled(isAudioOrSub);
+                h.switchDefault.setEnabled(true);
                 h.switchDefault.setChecked(t.setDefault || t.isDefault);
                 h.switchDefault.setOnCheckedChangeListener((btn, checked) -> {
-                    if (h.binding || !isAudioOrSub) return;
+                    if (h.binding) return;
                     defaultListener.onDefaultChanged(t, checked);
                 });
 
@@ -1969,7 +1989,8 @@ public class RemuxActivity extends AppCompatActivity {
 
         private void bindPills(Context ctx, LinearLayout container, ToolModels.TrackInfo t) {
             container.removeAllViews();
-            if (t.codec != null && !t.codec.isEmpty()) addPill(ctx, container, t.codec.toUpperCase(Locale.US));
+            String codecLabel = shortenCodecPill(t.codec);
+            if (!codecLabel.isEmpty()) addPill(ctx, container, codecLabel);
             if (t.width > 0 && t.height > 0) addPill(ctx, container, t.height + "p");
             if (t.channels > 0) {
                 addPill(ctx, container, t.channels == 6 ? "5.1" : (t.channels == 8 ? "7.1" : (t.channels + "ch")));
@@ -1979,6 +2000,29 @@ public class RemuxActivity extends AppCompatActivity {
             if (t.delayMs != 0) {
                 addPill(ctx, container, (t.delayMs > 0 ? "+" : "") + t.delayMs + "ms");
             }
+        }
+
+        private static String shortenCodecPill(String codec) {
+            if (codec == null) return "";
+            String trimmed = codec.trim();
+            if (trimmed.isEmpty()) return "";
+            String upper = trimmed.toUpperCase(Locale.US);
+            if (upper.contains("HEVC") || upper.contains("H.265") || upper.contains("MPEG-H")) {
+                return "HEVC";
+            }
+            if (upper.contains("AVC") || upper.contains("H.264") || upper.contains("MPEG-4P10")) {
+                return "AVC";
+            }
+            if (upper.contains("SUBRIP") || upper.equals("SRT") || upper.contains("/SRT")) {
+                return "SRT";
+            }
+            if (upper.contains("SUBSTATIONALPHA") || upper.contains("SUBSTATION ALPHA")) {
+                return "ASS";
+            }
+            if (upper.contains("HDMV PGS") || upper.equals("PGS")) {
+                return "PGS";
+            }
+            return upper;
         }
 
         private void addPill(Context ctx, LinearLayout container, String text) {
